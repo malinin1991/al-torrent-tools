@@ -184,7 +184,7 @@ def test_folder_move_keeps_real_additions_deletions_and_rebuilt_files(env):
 
 
 @pytest.mark.parametrize("condition", ["unknown_prior_hash", "partial", "hash_failure"])
-def test_unproven_folder_moves_remain_new_and_removed(env, condition):
+def test_unproven_folder_moves_remain_new_and_removed(env, condition, monkeypatch):
     env.version("old", {"Old/ep01.mkv": b"same episode"})
     env.track("old")
     env.supersede("old")
@@ -198,13 +198,18 @@ def test_unproven_folder_moves_remain_new_and_removed(env, condition):
         target.rename(Path(str(target) + ".!qB"))
         env.progress["current"] = {0: 0.5}
     else:
-        target.chmod(0)
+        from app.services import file_hasher
 
-    try:
-        result = env.track("current")
-    finally:
-        if condition == "hash_failure":
-            target.chmod(0o600)
+        real_hash = file_hasher.hash_file_blake3
+
+        def inaccessible(path, **kwargs):
+            if Path(path).resolve() == target.resolve():
+                raise PermissionError("Current source cannot be read")
+            return real_hash(path, **kwargs)
+
+        monkeypatch.setattr(file_hasher, "hash_file_blake3", inaccessible)
+
+    result = env.track("current")
 
     assert env.statuses("current") == {"New/ep01.mkv": "new"}
     assert not env.events("current", kind="relocated")
