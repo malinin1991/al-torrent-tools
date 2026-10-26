@@ -1,0 +1,47 @@
+{
+  "ok": true,
+  "run_id": "1aeff006a555",
+  "release": "release-20261026-155046",
+  "runtime_image": "registry.mageek.su/al-torrent-tools@sha256:20842739a8b9a861e5b7e0cc58d010c265f5770bf13c4e4808b82657858e04cb",
+  "qa_image": null,
+  "expected_python_version": "3.15.1",
+  "source_files": 176,
+  "architectures": {
+    "arm64": {
+      "runtime": true,
+      "architecture": "aarch64",
+      "source_files": 176,
+      "build_time": "2026-10-26T08:50:46Z",
+      "git_sha": "2bc860e",
+      "python": "3.15.1",
+      "mediainfo": "26.10",
+      "native": true,
+      "http": true,
+      "migration": "0029_backoffice_torrent_cache",
+      "http_requests": 22
+    },
+    "amd64": {
+      "runtime": true,
+      "architecture": "x86_64",
+      "source_files": 176,
+      "build_time": "2026-10-26T08:50:46Z",
+      "git_sha": "2bc860e",
+      "python": "3.15.1",
+      "mediainfo": "26.10",
+      "native": false,
+      "http": true,
+      "migration": "0029_backoffice_torrent_cache",
+      "http_requests": 22
+    }
+  },
+  "qa_suite": null,
+  "source_snapshot_unchanged": true,
+  "full_source_files": 292,
+  "full_source_snapshot_unchanged": true,
+  "cleanup": {
+    "all_owned_containers_removed": true,
+    "all_owned_networks_removed": true,
+    "volumes_created": false
+  },
+  "finished_utc": "2026-10-26T08:55:22.533950+00:00"
+}

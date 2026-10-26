@@ -1,0 +1,13 @@
+{
+  "ok": true,
+  "release": "release-20261026-155046",
+  "release_digest": "sha256:20842739a8b9a861e5b7e0cc58d010c265f5770bf13c4e4808b82657858e04cb",
+  "latest_digest": "sha256:20842739a8b9a861e5b7e0cc58d010c265f5770bf13c4e4808b82657858e04cb",
+  "platforms": [
+    "linux/amd64",
+    "linux/arm64"
+  ],
+  "classic_docker_manifest": true,
+  "attestation_manifests_absent": true,
+  "verified_utc": "2026-10-26T08:57:35.045034+00:00"
+}

@@ -1,0 +1,8 @@
+{
+  "containerimage.descriptor": {
+    "mediaType": "application/vnd.docker.distribution.manifest.list.v2+json",
+    "digest": "sha256:20842739a8b9a861e5b7e0cc58d010c265f5770bf13c4e4808b82657858e04cb",
+    "size": 685
+  },
+  "image.name": "registry.mageek.su/al-torrent-tools"
+}

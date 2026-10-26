@@ -1,0 +1,190 @@
+[
+  {
+    "argv": [
+      "docker",
+      "network",
+      "create",
+      "--internal",
+      "--label",
+      "altt.release-validation=9c2a90cc61d1",
+      "--label",
+      "altt.release=release-20261026-155046",
+      "altt-rv-9c2a90cc61d1"
+    ],
+    "exit_code": 0,
+    "elapsed_sec": 0.069
+  },
+  {
+    "argv": [
+      "docker",
+      "run",
+      "--detach",
+      "--rm",
+      "--name",
+      "altt-rv-9c2a90cc61d1-postgres",
+      "--label",
+      "altt.release-validation=9c2a90cc61d1",
+      "--label",
+      "altt.release=release-20261026-155046",
+      "--platform",
+      "linux/arm64",
+      "--network",
+      "altt-rv-9c2a90cc61d1",
+      "--tmpfs",
+      "/var/lib/postgresql/data",
+      "-e",
+      "POSTGRES_USER=altt_validation",
+      "-e",
+      "POSTGRES_PASSWORD=local-validation-only",
+      "-e",
+      "POSTGRES_DB=altt_test",
+      "postgres:16"
+    ],
+    "exit_code": 0,
+    "elapsed_sec": 0.358
+  },
+  {
+    "argv": [
+      "docker",
+      "exec",
+      "altt-rv-9c2a90cc61d1-postgres",
+      "pg_isready",
+      "-U",
+      "altt_validation",
+      "-d",
+      "altt_test"
+    ],
+    "exit_code": 2,
+    "elapsed_sec": 0.166
+  },
+  {
+    "argv": [
+      "docker",
+      "exec",
+      "altt-rv-9c2a90cc61d1-postgres",
+      "pg_isready",
+      "-U",
+      "altt_validation",
+      "-d",
+      "altt_test"
+    ],
+    "exit_code": 0,
+    "elapsed_sec": 0.102
+  },
+  {
+    "argv": [
+      "docker",
+      "run",
+      "--rm",
+      "--name",
+      "altt-rv-9c2a90cc61d1-pytest",
+      "--label",
+      "altt.release-validation=9c2a90cc61d1",
+      "--label",
+      "altt.release=release-20261026-155046",
+      "--platform",
+      "linux/arm64",
+      "--network",
+      "altt-rv-9c2a90cc61d1",
+      "--workdir",
+      "/app",
+      "-e",
+      "PYTHONPATH=/app",
+      "-e",
+      "PYTHONDONTWRITEBYTECODE=1",
+      "-e",
+      "ALTT_TEST_POSTGRES_URL=postgresql+psycopg://altt_validation:local-validation-only@altt-rv-9c2a90cc61d1-postgres:5432/altt_test",
+      "-e",
+      "DATABASE_URL=postgresql+psycopg://altt_validation:local-validation-only@altt-rv-9c2a90cc61d1-postgres:5432/altt_test",
+      "-e",
+      "APP_ENV=dev",
+      "-e",
+      "SECRET_KEY=isolated-validation-no-production-secrets",
+      "-e",
+      "EXPECTED_BUILD_TIME=2026-10-26T08:50:46Z",
+      "-e",
+      "EXPECTED_GIT_SHA=2bc860e",
+      "--mount",
+      "type=bind,src=/private/tmp/altt-publish-release-20261026-155046/qa,dst=/validation",
+      "--entrypoint",
+      "python",
+      "altt-release-qa:release-20261026-155046",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "--junitxml=/validation/pytest-junit.xml"
+    ],
+    "exit_code": 0,
+    "elapsed_sec": 64.207
+  },
+  {
+    "argv": [
+      "docker",
+      "inspect",
+      "--format",
+      "{{json .Config.Labels}}",
+      "altt-rv-9c2a90cc61d1-pytest"
+    ],
+    "exit_code": 1,
+    "elapsed_sec": 0.038
+  },
+  {
+    "argv": [
+      "docker",
+      "inspect",
+      "--format",
+      "{{json .Config.Labels}}",
+      "altt-rv-9c2a90cc61d1-postgres"
+    ],
+    "exit_code": 0,
+    "elapsed_sec": 0.018
+  },
+  {
+    "argv": [
+      "docker",
+      "rm",
+      "--force",
+      "altt-rv-9c2a90cc61d1-postgres"
+    ],
+    "exit_code": 0,
+    "elapsed_sec": 0.204
+  },
+  {
+    "argv": [
+      "docker",
+      "network",
+      "rm",
+      "altt-rv-9c2a90cc61d1"
+    ],
+    "exit_code": 0,
+    "elapsed_sec": 0.134
+  },
+  {
+    "argv": [
+      "docker",
+      "ps",
+      "-a",
+      "--filter",
+      "label=altt.release-validation=9c2a90cc61d1",
+      "--format",
+      "{{.Names}}"
+    ],
+    "exit_code": 0,
+    "elapsed_sec": 0.03
+  },
+  {
+    "argv": [
+      "docker",
+      "network",
+      "ls",
+      "--filter",
+      "label=altt.release-validation=9c2a90cc61d1",
+      "--format",
+      "{{.Name}}"
+    ],
+    "exit_code": 0,
+    "elapsed_sec": 0.027
+  }
+]

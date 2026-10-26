@@ -1,0 +1,107 @@
+{
+  "status": "published",
+  "published": true,
+  "latest_changed": true,
+  "release": "release-20261026-155046",
+  "repository": "registry.mageek.su/al-torrent-tools",
+  "release_tag": "registry.mageek.su/al-torrent-tools:release-20261026-155046",
+  "latest_tag": "registry.mageek.su/al-torrent-tools:latest",
+  "digest": "sha256:20842739a8b9a861e5b7e0cc58d010c265f5770bf13c4e4808b82657858e04cb",
+  "previous_latest_digest": "sha256:580c5ccebce1e5d566588605b45b1edc338a848bdb8382e17509778c0b9c9e8f",
+  "published_utc": "2026-10-26T08:57:35.045034+00:00",
+  "platforms": [
+    "linux/arm64",
+    "linux/amd64"
+  ],
+  "git_commit": "2bc860e6956220b7bd0ab3eaf7b818f2a096f3ad",
+  "image_git_sha": "2bc860e",
+  "feature_commit": "7df4036",
+  "working_tree_included": false,
+  "feature": "Ignore FUSE hidden files; recognize hash-confirmed folder relocations without false new/removed statuses or notifications",
+  "build_time_utc": "2026-10-26T08:50:46Z",
+  "release_tag_timezone": "Asia/Novosibirsk",
+  "runtime_target": "runtime",
+  "base_image": "docker.io/library/python:3.15.1-slim-trixie",
+  "base_image_digest": "sha256:533b0b2f9b5d46fd097091cf826f27902f1d6c3bca714b6dc74551356aa97a51",
+  "source_manifest_sha256": "3e375e48a51818df95196047fa5bbb51d8e290d16c74415f19ab2fd706c8eedf",
+  "source_files": 292,
+  "runtime_files": 176,
+  "pytest": {
+    "tests": 1836,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 1,
+    "passed": 1835,
+    "duration_sec": 60.861,
+    "postgres_major": 16,
+    "platform": "linux/arm64",
+    "python": "3.15.1",
+    "postgresql": 16
+  },
+  "runtime_checks": {
+    "arm64": {
+      "runtime": true,
+      "architecture": "aarch64",
+      "source_files": 176,
+      "build_time": "2026-10-26T08:50:46Z",
+      "git_sha": "2bc860e",
+      "python": "3.15.1",
+      "mediainfo": "26.10",
+      "native": true,
+      "http": true,
+      "migration": "0029_backoffice_torrent_cache",
+      "http_requests": 22
+    },
+    "amd64": {
+      "runtime": true,
+      "architecture": "x86_64",
+      "source_files": 176,
+      "build_time": "2026-10-26T08:50:46Z",
+      "git_sha": "2bc860e",
+      "python": "3.15.1",
+      "mediainfo": "26.10",
+      "native": false,
+      "http": true,
+      "migration": "0029_backoffice_torrent_cache",
+      "http_requests": 22
+    }
+  },
+  "validation": {
+    "runtime_ok": true,
+    "qa_ok": true,
+    "full_source_snapshot_unchanged": true,
+    "source_bytes_match_clean_git_snapshot": true,
+    "dotenv_absent": true,
+    "pip_check_passed": true,
+    "both_architectures_migrated_to": "0029_backoffice_torrent_cache",
+    "http_requests_per_architecture": 22,
+    "amd64_execution": "emulated",
+    "network": "Isolated internal Docker networks; disposable PostgreSQL 16; no production settings or volumes"
+  },
+  "feature_checks": [
+    "FUSE files ignored by scan/UI/cleanup",
+    "BLAKE3-confirmed folder moves settle to ok",
+    "Repeated sync/inventory retain relocations",
+    "New torrent_id and sequential A-to-B-to-C moves",
+    "Returning deleted files remain new",
+    "Partial/unreadable/unknown hashes do not prove relocation",
+    "Real additions/deletions/rebuilds preserved",
+    "Telegram false add/remove suppressed",
+    "MediaInfo and automatic encoding readiness preserved"
+  ],
+  "skip_reason": "Optional MiniJinja experiment requires a separate environment",
+  "production_services_updated": false,
+  "cleanup": {
+    "runtime": {
+      "all_owned_containers_removed": true,
+      "all_owned_networks_removed": true,
+      "volumes_created": false
+    },
+    "qa": {
+      "all_owned_containers_removed": true,
+      "all_owned_networks_removed": true,
+      "volumes_created": false
+    }
+  },
+  "evidence_directory": "docs/releases/release-20261026-155046"
+}

@@ -1,0 +1,69 @@
+{
+  "buildx.build.provenance": {
+    "builder": {
+      "id": ""
+    },
+    "buildType": "https://mobyproject.org/buildkit@v1",
+    "materials": [
+      {
+        "uri": "pkg:docker/python@3.15.1-slim-trixie?platform=linux%2Farm64",
+        "digest": {
+          "sha256": "533b0b2f9b5d46fd097091cf826f27902f1d6c3bca714b6dc74551356aa97a51"
+        }
+      }
+    ],
+    "invocation": {
+      "configSource": {
+        "entryPoint": "Dockerfile"
+      },
+      "parameters": {
+        "frontend": "dockerfile.v0",
+        "args": {
+          "build-arg:BUILD_TIME": "2026-10-26T08:50:46Z",
+          "build-arg:GIT_SHA": "2bc860e",
+          "target": "development"
+        },
+        "locals": [
+          {
+            "name": "context"
+          },
+          {
+            "name": "dockerfile"
+          }
+        ],
+        "root": {
+          "configSource": {
+            "path": "Dockerfile"
+          },
+          "request": {
+            "args": {
+              "build-arg:BUILD_TIME": "2026-10-26T08:50:46Z",
+              "build-arg:GIT_SHA": "2bc860e",
+              "target": "development"
+            }
+          }
+        },
+        "compatibilityVersion": 20
+      },
+      "environment": {
+        "dockerfileVersion": "1.24.0",
+        "platform": "linux/arm64"
+      }
+    }
+  },
+  "buildx.build.ref": "container/container0/p5hhxf3cgsman359kmr4dekzn",
+  "containerimage.descriptor": {
+    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+    "digest": "sha256:1288da6380c7095025ce3a33efb05a25f9492b735254f8621c489b972a2b94e6",
+    "size": 2762,
+    "annotations": {
+      "org.opencontainers.image.created": "2026-10-26T08:54:04Z"
+    },
+    "platform": {
+      "architecture": "arm64",
+      "os": "linux"
+    }
+  },
+  "containerimage.digest": "sha256:1288da6380c7095025ce3a33efb05a25f9492b735254f8621c489b972a2b94e6",
+  "image.name": "docker.io/library/altt-release-qa:release-20261026-155046"
+}

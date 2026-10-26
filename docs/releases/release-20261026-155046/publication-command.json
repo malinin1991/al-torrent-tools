@@ -1,0 +1,11 @@
+[
+  "docker",
+  "buildx",
+  "imagetools",
+  "create",
+  "--tag",
+  "registry.mageek.su/al-torrent-tools:latest",
+  "--metadata-file",
+  "/private/tmp/altt-publish-release-20261026-155046/latest-promotion-metadata.json",
+  "registry.mageek.su/al-torrent-tools@sha256:20842739a8b9a861e5b7e0cc58d010c265f5770bf13c4e4808b82657858e04cb"
+]
