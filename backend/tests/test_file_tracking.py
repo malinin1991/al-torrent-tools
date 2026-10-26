@@ -3763,8 +3763,8 @@ def test_sync_composition_keeps_baseline_new_when_hash_exists(
     assert synced.has_prior_version is False
     assert row_a.ui_status == UI_STATUS_NEW
     assert row_b.ui_status == UI_STATUS_NEW
-    # previous files + hashed_paths lookup (prior замокан)
-    assert len(scalars_calls) == 2
+    # previous files + persisted relocations + hashed_paths lookup (prior замокан)
+    assert len(scalars_calls) == 3
 
 
 def test_sync_composition_mixed_keeps_sticky_new_after_hash(
@@ -4044,8 +4044,8 @@ def test_prior_version_hash_selection() -> None:
     assert service2._prior_version_hash(torrent_id=7, current_hash="aa" * 20) is None  # type: ignore[attr-defined]
 
 
-def test_prior_version_hashes_single_in_query() -> None:
-    """content_hash прошлой версии собираются одним IN-запросом (без N+1)."""
+def test_prior_version_hashes_batched_queries() -> None:
+    """Snapshots и legacy content_hash собираются пакетно, без N+1."""
     db = MagicMock()
     prior_files = [
         SimpleNamespace(relative_path="a.mkv", full_path="/m/a.mkv"),
@@ -4067,14 +4067,14 @@ def test_prior_version_hashes_single_in_query() -> None:
 
     def fake_scalars(_stmt):
         calls["n"] += 1
-        return FakeScalars(prior_files if calls["n"] == 1 else disk)
+        return FakeScalars({1: prior_files, 2: [], 3: disk}[calls["n"]])
 
     db.scalars.side_effect = fake_scalars
     service = FileTrackerService(db)
     result = service._prior_version_hashes(prior_hash="bb" * 20)  # type: ignore[attr-defined]
     assert result == {"a.mkv": "h1", "b.mkv": "h2"}
-    # ровно 2 запроса scalars: TorrentFile + DiskFileHash IN (не N+1)
-    assert calls["n"] == 2
+    # TorrentFile + per-version readiness IN + legacy DiskFileHash IN.
+    assert calls["n"] == 3
 
 
 def test_sync_composition_prior_archive_but_lost_composition(
@@ -4213,7 +4213,11 @@ def test_early_sync_does_not_persist_events(monkeypatch: pytest.MonkeyPatch) -> 
     assert notified == []
 
 
-def test_find_orphans_skips_ds_store(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "ignored_name",
+    [".DS_Store", ".fuse_hidden0001638400000087", ".fuse_hidden", ".fuse_hidden123.mkv"],
+)
+def test_find_orphans_skips_service_files(tmp_path: Path, ignored_name: str) -> None:
     from app.services.file_tracker import FileTrackerService, KIND_ORPHAN
 
     media = tmp_path / "anilibria"
@@ -4221,8 +4225,8 @@ def test_find_orphans_skips_ds_store(tmp_path: Path) -> None:
     show.mkdir(parents=True)
     ep = show / "ep.mkv"
     ep.write_bytes(b"ok")
-    ds = show / ".DS_Store"
-    ds.write_bytes(b"junk")
+    ignored = show / ignored_name
+    ignored.write_bytes(b"temporary")
     stray = show / "extra.mkv"
     stray.write_bytes(b"x")
 
@@ -4233,8 +4237,8 @@ def test_find_orphans_skips_ds_store(tmp_path: Path) -> None:
         media_root=media,
     )
     paths = {c.full_path for c in changes if c.kind == KIND_ORPHAN}
-    assert str(stray.resolve()) in paths
-    assert not any(p and p.endswith(".DS_Store") for p in paths)
+    assert paths == {str(stray.resolve())}
+    assert ignored.read_bytes() == b"temporary"
 
 
 def test_track_clean_baseline_after_early_ok_settles_all_new(

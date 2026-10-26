@@ -368,6 +368,11 @@ def is_incomplete_path(path: Path) -> bool:
     return path.name.endswith(QB_INCOMPLETE_SUFFIX) or Path(str(path) + QB_INCOMPLETE_SUFFIX).is_file()
 
 
+def is_fuse_hidden_file(path: Path | str) -> bool:
+    """Временный файл FUSE после unlink открытого файла: игнорируем, не удаляем."""
+    return Path(path).name.startswith(".fuse_hidden")
+
+
 def is_junk_file(path: Path | str) -> bool:
     """Служебный мусор (.DS_Store, Thumbs.db, ._*), не контент торрента."""
     name = Path(path).name

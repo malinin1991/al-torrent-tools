@@ -25,6 +25,13 @@ from app.db.models import (
     TrackedRelease,
 )
 from app.services.file_hasher import clamp_hash_workers, hash_paths_parallel
+from app.services.file_relocations import (
+    KIND_RELOCATED,
+    FileRelocation,
+    is_relocated_change,
+    load_relocations,
+    match_relocations,
+)
 from app.services.hevc_pairing import classify_archive_codec, rip_family_key
 from app.services.torrent_archive import TorrentArchiveService
 from app.services.torrent_files_meta import (
@@ -33,6 +40,7 @@ from app.services.torrent_files_meta import (
     extract_qb_file_priorities,
     extract_qb_file_progress,
     extract_qb_save_path,
+    is_fuse_hidden_file,
     is_incomplete_path,
     is_junk_file,
     is_partial_only,
@@ -57,7 +65,7 @@ KIND_MODIFIED = "modified"
 KIND_MISSING = "missing"
 KIND_ORPHAN = "orphan"
 
-EVENT_KINDS = frozenset({KIND_ADDED, KIND_REMOVED, KIND_MODIFIED, KIND_MISSING, KIND_ORPHAN})
+EVENT_KINDS = frozenset({KIND_ADDED, KIND_REMOVED, KIND_MODIFIED, KIND_MISSING, KIND_ORPHAN, KIND_RELOCATED})
 
 # Sticky UI-статусы на torrent_files (привязаны к торренту, не к диску).
 UI_STATUS_NEW = "new"
@@ -128,6 +136,7 @@ class _CompositionSync:
     prior_info_hash: str | None = None
     prior_archive_id: int | None = None
     ui_transitions: list[UiStatusTransition] = field(default_factory=list)
+    relocations: dict[str, FileRelocation] = field(default_factory=dict)
 
 
 class FileTrackerService:
@@ -254,6 +263,9 @@ class FileTrackerService:
         content_path = synced.content_path
         first_seen_paths = set(getattr(synced, "first_seen_paths", None) or set())
         has_prior_version = result.has_prior_version
+        relocations = dict(getattr(synced, "relocations", None) or {})
+        relocation_changes: list[FileChange] = []
+        relocation_events: list[FileChangeEvent] = []
 
         media_root = resolve_media_root()
         hash_phase_changes: list[FileChange] = []
@@ -266,6 +278,13 @@ class FileTrackerService:
             ).all()
         )
         rows_by_rel = {row.relative_path: row for row in rows}
+        current_paths = set(rows_by_rel)
+        current_full_paths = {row.relative_path: row.full_path for row in rows}
+        # Не подтверждаем перенос по файлу, который qB ещё качает/проверяет.
+        relocation_eligible = {
+            row.relative_path for row in rows
+            if not bool(getattr(row, "is_checking", False))
+        }
         # Пока идёт hash_torrent — overlay «проверка» в БД (UI/HEVC без обхода диска).
         self._apply_hash_checking_overlay(rows, active=True)
 
@@ -276,6 +295,23 @@ class FileTrackerService:
             release_id=release_id,
         )
         prior_hash_by_rel = self._prior_version_hashes(prior_hash=prior_hash or "")
+        prior_files = self._prior_version_files(prior_hash=prior_hash) if prior_hash else {}
+        relocation_hash_by_rel = prior_hash_by_rel
+        new_fulls = {
+            self._canonical_full_path(full) for full in current_full_paths.values() if full
+        }
+        if any(
+            rel not in current_paths and full and self._canonical_full_path(full) in new_fulls
+            for rel, full in prior_files.items()
+        ):
+            from app.services.relocation_prior import load_prior_content_hashes
+
+            # При том же absolute path legacy cache мог уже описывать новую
+            # версию; перенос доказывает только сохранённый version snapshot.
+            relocation_hash_by_rel = load_prior_content_hashes(
+                self._db, prior_hash=prior_hash or "", prior_files=prior_files,
+                exclude_disk_paths=new_fulls,
+            )
         to_hash: list[Path] = []
         path_to_rel: dict[str, str] = {}
         for row in rows:
@@ -342,10 +378,72 @@ class FileTrackerService:
                 if stats.get("stopped"):
                     self._log("hash_torrent: остановка по запросу (прогресс хешей сохранён)", "warning")
                     raise JobStopRequested()
-            for full, rel in path_to_rel.items():
-                new_row = self._db.scalar(
+            hashed_rows = {
+                rel: self._db.scalar(
                     select(DiskFileHash).where(DiskFileHash.full_path == full).limit(1)
                 )
+                for full, rel in path_to_rel.items()
+            }
+            current_hashes = {
+                rel: content for full, rel in path_to_rel.items()
+                if rel in relocation_eligible
+                and (content := self._verified_relocation_hash(hashed_rows[rel], full))
+            }
+            confirmed: dict[str, FileRelocation] = {}
+            if prior_hash:
+                confirmed = match_relocations(
+                    prior_info_hash=prior_hash,
+                    prior_files=prior_files,
+                    prior_hashes=relocation_hash_by_rel,
+                    current_paths=current_paths,
+                    current_hashes=current_hashes,
+                    current_full_paths=current_full_paths,
+                )
+            elif current_hashes:
+                from app.services.relocation_prior import find_relocation_prior
+
+                prior_archive, confirmed = find_relocation_prior(
+                    self._db,
+                    torrent_id=torrent_id,
+                    current_hash=prepared.normalized_hash,
+                    release_id=release_id,
+                    current_paths=current_paths,
+                    current_hashes=current_hashes,
+                    current_full_paths=current_full_paths,
+                )
+                if prior_archive is not None:
+                    prior_hash = prior_archive.info_hash.strip().lower()
+                    has_prior_version = result.has_prior_version = True
+                    result.prior_info_hash = prior_hash
+                    result.prior_archive_id = prior_archive.id
+                    is_baseline = False
+                    prior_files = self._prior_version_files(prior_hash=prior_hash)
+                    # Не читаем legacy disk hash после перезаписи текущего пути.
+                    from app.services.relocation_prior import load_prior_content_hashes
+
+                    prior_hash_by_rel = load_prior_content_hashes(
+                        self._db, prior_hash=prior_hash, prior_files=prior_files,
+                        exclude_disk_paths={full for full in current_full_paths.values() if full},
+                    )
+                    first_seen_paths = current_paths - set(prior_files)
+                    for old_rel in set(prior_files) - current_paths:
+                        hash_phase_changes.append(FileChange(
+                            kind=KIND_REMOVED, relative_path=old_rel,
+                            full_path=prior_files[old_rel],
+                        ))
+            for rel, proof in confirmed.items():
+                if rel not in relocations:
+                    relocation_changes.append(FileChange(
+                        kind=KIND_RELOCATED, relative_path=rel,
+                        full_path=proof.full_path, details=proof.details,
+                    ))
+                    relocations[rel] = proof
+            first_seen_paths.difference_update(relocations)
+            for rel, proof in relocations.items():
+                prior_hash_by_rel[rel] = proof.content_hash
+
+            for full, rel in path_to_rel.items():
+                new_row = hashed_rows[rel]
                 new_content = (new_row.content_hash if new_row else None) or ""
                 file_row = rows_by_rel.get(rel)
                 if file_row is None:
@@ -379,7 +477,9 @@ class FileTrackerService:
                 )
                 after = (file_row.ui_status or "").strip().lower()
                 reason = (
-                    "hash_mismatch"
+                    "folder_relocated"
+                    if rel in confirmed and matched
+                    else "hash_mismatch"
                     if mismatch
                     else "hash_match"
                     if matched
@@ -402,6 +502,16 @@ class FileTrackerService:
                                  prior_info_hash=prior_hash,
                                  confirmed=bool(is_baseline or first_seen or mismatch or matched))
                 settled_rels.add(rel)
+            if relocation_changes:
+                # Доказательство и new→ok сохраняются в одной транзакции.
+                relocation_events = self._persist_events(
+                    release_id=release_id, torrent_id=torrent_id,
+                    info_hash=prepared.normalized_hash,
+                    changes=self._filter_duplicate_changes(
+                        torrent_id=torrent_id, info_hash=prepared.normalized_hash,
+                        changes=relocation_changes,
+                    ),
+                )
         except JobStopRequested:
             self._apply_hash_checking_overlay(rows, active=False)
             raise
@@ -455,6 +565,10 @@ class FileTrackerService:
         # Orphan только под корнем контента торрента (не общий save_path года).
         # Пути других активных торрентов того же release_id — siblings, не orphan.
         known_paths = {r.full_path for r in rows if r.full_path}
+        known_paths.update(
+            self._canonical_full_path(proof.prior_full_path)
+            for proof in relocations.values() if proof.prior_full_path
+        )
         known_paths |= self._sibling_full_paths(
             release_id=release_id,
             current_hash=prepared.normalized_hash,
@@ -474,6 +588,9 @@ class FileTrackerService:
                 )
             )
 
+        hash_phase_changes = [change for change in hash_phase_changes if not is_relocated_change(change, relocations)]
+        result.changes = [change for change in result.changes if not is_relocated_change(change, relocations)]
+        result.changes.extend(relocation_changes)
         result.changes.extend(hash_phase_changes)
         filtered_changes = self._filter_duplicate_changes(
             torrent_id=torrent_id,
@@ -489,7 +606,7 @@ class FileTrackerService:
         # Одно уведомление на прогон:
         # - чистый baseline (нет prior и не mixed) → сводка «файлы в базе»
         # - prior или mixed (уже были ok/changed) → «изменения файлов» (➕ новый эпизод)
-        all_events = list(synced.events) + list(hash_events)
+        all_events = list(synced.events) + list(hash_events) + list(relocation_events)
         # Early sync мог уже записать added без TG — подтянем notified_at IS NULL.
         pending = self._unnotified_events(
             torrent_id=torrent_id,
@@ -501,6 +618,10 @@ class FileTrackerService:
             if ev.id not in seen_ids:
                 all_events.append(ev)
                 seen_ids.add(ev.id)
+        all_events = [
+            event for event in all_events
+            if event.kind != KIND_RELOCATED and not is_relocated_change(event, relocations)
+        ]
         if notify and all_events:
             self._maybe_notify_telegram(
                 release_id=release_id,
@@ -511,6 +632,25 @@ class FileTrackerService:
                 and not bool(getattr(synced, "baseline_had_known", False)),
             )
         return result
+
+    @staticmethod
+    def _verified_relocation_hash(disk: Any, full_path: str) -> str:
+        """Только актуальный BLAKE3 готового файла может доказать перенос."""
+        if disk is None or getattr(disk, "hash_algo", None) != "blake3":
+            return ""
+        content = getattr(disk, "content_hash", None)
+        if not isinstance(content, str) or not content:
+            return ""
+        path = Path(full_path)
+        try:
+            if not path.is_file() or is_incomplete_path(path):
+                return ""
+            stat = path.stat()
+            if disk.size != stat.st_size or disk.mtime != stat.st_mtime:
+                return ""
+        except OSError:
+            return ""
+        return content.strip().lower()
 
     @staticmethod
     def _settle_ui_status(
@@ -953,15 +1093,22 @@ class FileTrackerService:
         current_paths: set[str] | None = None,
     ) -> tuple[bool, set[str]]:
         """(есть_прошлая_версия, состав_прошлой_версии) для расчёта first_seen вне track."""
-        prior_hash = self._prior_version_hash(
-            torrent_id=torrent_id,
-            current_hash=info_hash,
-            release_id=release_id,
-            current_paths=current_paths,
-        )
+        relocations = load_relocations(self._db, info_hash)
+        relocation_priors = {proof.prior_info_hash for proof in relocations.values()}
+        if len(relocation_priors) == 1:
+            prior_hash = next(iter(relocation_priors))
+        else:
+            prior_hash = self._prior_version_hash(
+                torrent_id=torrent_id,
+                current_hash=info_hash,
+                release_id=release_id,
+                current_paths=current_paths,
+            )
         if prior_hash is None:
             return False, set()
-        return True, self._prior_version_paths(prior_hash=prior_hash)
+        paths = self._prior_version_paths(prior_hash=prior_hash)
+        paths.update(rel for rel, proof in relocations.items() if proof.prior_info_hash == prior_hash)
+        return True, paths
 
     @staticmethod
     def first_seen_for_path(
@@ -1061,36 +1208,16 @@ class FileTrackerService:
         return UI_STATUS_NEW
 
     def _prior_version_hashes(self, *, prior_hash: str) -> dict[str, str]:
-        """relative_path → content_hash файлов предыдущей версии торрента (один IN-запрос)."""
+        """Хеши prior: версионный snapshot, иначе legacy disk_file_hashes."""
         if not prior_hash:
             return {}
-        # Canonical без .!qB — иначе prior full_path с суффиксом не матчится с disk_file_hashes.
-        rel_by_canonical: dict[str, str] = {}
-        for row in self._db.scalars(
-            select(TorrentFile).where(TorrentFile.info_hash == prior_hash)
-        ).all():
-            if not row.full_path or not row.relative_path:
-                continue
-            canonical = self._canonical_full_path(row.full_path)
-            rel_by_canonical[canonical] = normalize_rel_path(row.relative_path)
-            # Также сырой путь на случай, если хеш писали до нормализации.
-            raw = str(row.full_path)
-            if raw not in rel_by_canonical:
-                rel_by_canonical[raw] = normalize_rel_path(row.relative_path)
-        if not rel_by_canonical:
-            return {}
-        result: dict[str, str] = {}
-        for dh in self._db.scalars(
-            select(DiskFileHash).where(DiskFileHash.full_path.in_(list(rel_by_canonical.keys())))
-        ).all():
-            if not dh.content_hash:
-                continue
-            rel = rel_by_canonical.get(dh.full_path) or rel_by_canonical.get(
-                self._canonical_full_path(dh.full_path)
-            )
-            if rel:
-                result[rel] = dh.content_hash
-        return result
+        from app.services.relocation_prior import load_prior_content_hashes
+
+        return load_prior_content_hashes(
+            self._db,
+            prior_hash=prior_hash,
+            prior_files=self._prior_version_files(prior_hash=prior_hash),
+        )
 
     def _prepare_track(
         self,
@@ -1173,13 +1300,21 @@ class FileTrackerService:
         current_paths_preview = {
             normalize_rel_path(m.relative_path) for m in file_metas if m.relative_path
         }
+        relocations = {
+            rel: proof for rel, proof in load_relocations(self._db, normalized_hash).items()
+            if rel in current_paths_preview
+        }
+        relocation_priors = {proof.prior_info_hash for proof in relocations.values()}
         # Prior: тот же torrent_id, иначе same-codec/rip family на release + path overlap.
-        prior_hash = self._prior_version_hash(
-            torrent_id=torrent_id,
-            current_hash=normalized_hash,
-            release_id=release_id,
-            current_paths=current_paths_preview,
-        )
+        if len(relocation_priors) == 1:
+            prior_hash = next(iter(relocation_priors))
+        else:
+            prior_hash = self._prior_version_hash(
+                torrent_id=torrent_id,
+                current_hash=normalized_hash,
+                release_id=release_id,
+                current_paths=current_paths_preview,
+            )
         prior_archive_id: int | None = None
         if prior_hash:
             prior_row = self._db.scalar(
@@ -1194,6 +1329,8 @@ class FileTrackerService:
         has_prior_version = prior_hash is not None
         prior_files = self._prior_version_files(prior_hash=prior_hash) if prior_hash else {}
         prior_version_paths = set(prior_files.keys())
+        relocations = {rel: proof for rel, proof in relocations.items() if proof.prior_info_hash == prior_hash}
+        prior_version_paths.update(relocations)
         current_paths: set[str] = set()
         now = utcnow()
         media_root = resolve_media_root()
@@ -1436,6 +1573,10 @@ class FileTrackerService:
                     )
                 )
 
+        composition_changes = [
+            change for change in composition_changes
+            if not is_relocated_change(change, relocations)
+        ]
         self._db.commit()
         result.changes.extend(composition_changes)
         result.has_prior_version = has_prior_version
@@ -1461,6 +1602,7 @@ class FileTrackerService:
             prior_info_hash=prior_hash,
             prior_archive_id=prior_archive_id,
             ui_transitions=ui_transitions,
+            relocations=relocations,
         )
 
     def _find_orphans_under_root(
@@ -1485,7 +1627,7 @@ class FileTrackerService:
                 continue
             if path.name.endswith(".!qB"):
                 continue
-            if is_junk_file(path):
+            if is_fuse_hidden_file(path) or is_junk_file(path):
                 continue
             try:
                 resolved = path.resolve()
@@ -1512,7 +1654,7 @@ class FileTrackerService:
         changes: list[FileChange],
     ) -> list[FileChange]:
         """Не дублировать повторные missing/modified/removed/orphan для того же пути."""
-        dedup_kinds = {KIND_MISSING, KIND_MODIFIED, KIND_REMOVED, KIND_ORPHAN}
+        dedup_kinds = {KIND_MISSING, KIND_MODIFIED, KIND_REMOVED, KIND_ORPHAN, KIND_RELOCATED}
         filtered: list[FileChange] = []
         for change in changes:
             if change.kind not in dedup_kinds:

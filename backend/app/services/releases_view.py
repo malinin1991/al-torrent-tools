@@ -32,6 +32,12 @@ from app.services.file_tracker import (
     file_status_for_ui,
     resolve_orphan_scan_root,
 )
+from app.services.file_relocations import (
+    KIND_RELOCATED,
+    FileRelocation,
+    is_relocated_change,
+    parse_relocation,
+)
 from app.services.automatic_encoder import enabled as automatic_encoder_enabled
 from app.services.hevc_pairing import (
     HevcFilter,
@@ -50,6 +56,7 @@ from app.services.runtime_settings import get_setting_value
 from app.services.torrent_files_meta import (
     QB_INCOMPLETE_SUFFIX,
     complete_path_for,
+    is_fuse_hidden_file,
     is_junk_file,
     is_under_media_root,
     resolve_media_root,
@@ -895,6 +902,9 @@ def _filter_removed_candidates(
         else:
             display, full = item  # type: ignore[misc]
             kind = KIND_REMOVED
+        # Включая старые orphan-события, чей временный файл уже исчез с диска.
+        if is_fuse_hidden_file(display or "") or (full and is_fuse_hidden_file(full)):
+            continue
         normalized.append((display or "", full, kind or KIND_REMOVED))
 
     def _is_sibling_owned(display: str, full: str | None) -> bool:
@@ -1391,7 +1401,10 @@ def _recent_events_by_info_hash(
         select(FileChangeEvent)
         .where(
             FileChangeEvent.release_id.in_(release_ids),
-            FileChangeEvent.created_at >= since,
+            or_(
+                FileChangeEvent.created_at >= since,
+                FileChangeEvent.kind == KIND_RELOCATED,
+            ),
         )
         .order_by(FileChangeEvent.id.desc())
     ).all()
@@ -1411,13 +1424,28 @@ def _recent_events_by_info_hash(
         else:
             archive_hash_by_torrent[tid] = key
 
+    # Proofs outlive the notification window. Gather them before reading the
+    # overlays: a retry can append another added/removed after hash settlement.
+    relocations_by_hash: dict[str, dict[str, FileRelocation]] = {}
+    for row in rows:
+        hash_key = (getattr(row, "info_hash", None) or "").strip().lower()
+        proof = parse_relocation(row)
+        if hash_key and proof is not None:
+            relocations_by_hash.setdefault(hash_key, {}).setdefault(proof.relative_path, proof)
+
     result: dict[str, _TorrentEvents] = {}
     removed_seen: dict[str, set[str]] = {}
     for row in rows:
         hash_key = (getattr(row, "info_hash", None) or "").strip().lower()
+        # A relocation proof must identify its own version explicitly. Legacy
+        # torrent_id fallback is only for the original file-change events.
+        if row.kind == KIND_RELOCATED and (not hash_key or parse_relocation(row) is None):
+            continue
         if not hash_key and row.torrent_id is not None:
             hash_key = archive_hash_by_torrent.get(int(row.torrent_id), "")
         if not hash_key:
+            continue
+        if is_relocated_change(row, relocations_by_hash.get(hash_key, {})):
             continue
         bucket = result.setdefault(hash_key, _TorrentEvents())
         path_key = row.relative_path or row.full_path or ""

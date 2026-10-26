@@ -121,7 +121,7 @@ async def run_hash_torrent(db: Session, job_id: int, params: dict[str, Any]) -> 
     media_paths: set[str] = set()
     for change in getattr(result, "changes", []) or []:
         fp = getattr(change, "full_path", None)
-        if getattr(change, "kind", None) in ("added", "modified") and fp:
+        if getattr(change, "kind", None) in ("added", "modified", "relocated") and fp:
             media_paths.add(str(fp))
 
     from app.services.mediainfo import mediainfo_paths_parallel

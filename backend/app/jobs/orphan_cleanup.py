@@ -16,6 +16,7 @@ from app.services.job_runner import JobStopRequested, is_stop_requested
 from app.services.qb_inventory import InventoryResult, build_inventory, connect_master
 from app.services.torrent_files_meta import (
     QB_INCOMPLETE_SUFFIX,
+    is_fuse_hidden_file,
     is_junk_dir,
     is_junk_file,
     is_under_media_root,
@@ -91,6 +92,8 @@ def find_orphan_files(
     for path in media_root.rglob("*"):
         if not path.is_file():
             continue
+        if is_fuse_hidden_file(path):
+            continue
         if path.name.endswith(QB_INCOMPLETE_SUFFIX):
             continue
         if path.suffix.lower() not in MEDIA_EXTENSIONS:
@@ -112,6 +115,8 @@ def find_junk_files(*, media_root: Path) -> list[Path]:
     for path in media_root.rglob("*"):
         if not path.is_file():
             continue
+        if is_fuse_hidden_file(path):
+            continue
         if not is_junk_file(path):
             continue
         try:
@@ -129,8 +134,15 @@ def find_junk_dirs(*, media_root: Path) -> list[Path]:
     if not media_root.is_dir():
         return []
     dirs: list[Path] = []
+    protected_dirs: set[Path] = set()
     root = media_root.resolve()
     for path in media_root.rglob("*"):
+        if is_fuse_hidden_file(path) and path.is_file():
+            try:
+                protected_dirs.update(path.resolve().parents)
+            except OSError:
+                pass
+            continue
         if not path.is_dir():
             continue
         if not is_junk_dir(path):
@@ -144,6 +156,9 @@ def find_junk_dirs(*, media_root: Path) -> list[Path]:
         if not is_under_media_root(resolved, media_root=media_root):
             continue
         dirs.append(resolved)
+    # FUSE сохраняет открытый удалённый файл до закрытия handle. Его родители
+    # тоже исключаются из кандидатов, иначе rmtree удалит файл вместе с деревом.
+    dirs = [path for path in dirs if path not in protected_dirs]
     dirs.sort(key=lambda p: len(p.parts), reverse=True)
     return dirs
 

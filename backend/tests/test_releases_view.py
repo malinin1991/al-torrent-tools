@@ -2,6 +2,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 from app.services.releases_view import (
     _build_file_rows,
     _info_hashes_with_active_hash_job,
@@ -431,6 +433,171 @@ def test_recent_events_skips_removed_superseded_by_added() -> None:
     result = _recent_events_by_info_hash(_events_db(rows), [1])
     assert result[info_hash].latest_by_path["ep.mkv"] == "added"
     assert result[info_hash].removed_candidates == []
+
+
+def _folder_move_event(*, info_hash="ab" * 20, **changes):
+    values = dict(
+        id=10,
+        torrent_id=10,
+        info_hash=info_hash,
+        kind="relocated",
+        relative_path="New/ep01.mkv",
+        full_path="/media/New/ep01.mkv",
+        details_json={
+            "prior_info_hash": "cd" * 20,
+            "prior_relative_path": "Old/ep01.mkv",
+            "prior_full_path": "/media/Old/ep01.mkv",
+            "content_hash": "ef" * 32,
+            "hash_algo": "blake3",
+        },
+    )
+    values.update(changes)
+    return SimpleNamespace(**values)
+
+
+def test_recent_events_hides_confirmed_move_overlays_after_retries() -> None:
+    current_hash, prior_hash = "ab" * 20, "cd" * 20
+    proof = _folder_move_event(info_hash=current_hash)
+    rows = [
+        _folder_move_event(id=14, kind="added", details_json={}),
+        _folder_move_event(id=13, kind="removed", relative_path="Old/ep01.mkv",
+                           full_path="/media/Old/ep01.mkv", details_json={}),
+        _folder_move_event(id=12, kind="orphan", relative_path=None,
+                           full_path="/media/Old/ep01.mkv", details_json={}),
+        _folder_move_event(id=11, kind="removed", relative_path="Old/real-removed.mkv",
+                           full_path="/media/Old/real-removed.mkv", details_json={}),
+        proof,
+        _folder_move_event(id=9, info_hash=prior_hash, kind="removed",
+                           relative_path="Old/ep01.mkv", full_path="/media/Old/ep01.mkv", details_json={}),
+    ]
+    db = _events_db(rows)
+
+    result = _recent_events_by_info_hash(db, [1])
+
+    assert result[current_hash].latest_by_path["New/ep01.mkv"] == "relocated"
+    assert result[current_hash].removed_candidates == [
+        ("Old/real-removed.mkv", "/media/Old/real-removed.mkv", "removed")
+    ]
+    assert result[prior_hash].removed_candidates == [
+        ("Old/ep01.mkv", "/media/Old/ep01.mkv", "removed")
+    ]
+    statement = db.scalars.call_args_list[0].args[0]
+    assert " OR " in str(statement)
+    assert "relocated" in statement.compile().params.values()
+
+
+def test_recent_events_relocation_without_version_hash_does_not_hide_legacy_removed() -> None:
+    current_hash = "ab" * 20
+    rows = [
+        _folder_move_event(info_hash=None),
+        _folder_move_event(id=9, info_hash=None, kind="removed", relative_path="Old/ep01.mkv",
+                           full_path="/media/Old/ep01.mkv", details_json={}),
+    ]
+    db = _events_db(rows)
+    db.scalars.side_effect = [
+        MagicMock(all=lambda: rows),
+        MagicMock(all=lambda: [SimpleNamespace(torrent_id=10, info_hash=current_hash, superseded=False)]),
+    ]
+
+    result = _recent_events_by_info_hash(db, [1])
+
+    assert result[current_hash].removed_candidates == [
+        ("Old/ep01.mkv", "/media/Old/ep01.mkv", "removed")
+    ]
+
+
+@pytest.mark.parametrize("later_kind", ["modified", "missing"])
+def test_recent_events_relocation_preserves_later_real_change(later_kind) -> None:
+    rows = [
+        _folder_move_event(id=11, kind=later_kind, details_json={}),
+        _folder_move_event(),
+    ]
+
+    result = _recent_events_by_info_hash(_events_db(rows), [1])
+
+    assert result[rows[0].info_hash].latest_by_path["New/ep01.mkv"] == later_kind
+
+
+@pytest.mark.parametrize("kind", ["removed", "orphan"])
+@pytest.mark.parametrize("proof_suffix,event_suffix", [(".!qB", ""), ("", ".!qB")])
+def test_recent_events_relocation_canonicalizes_legacy_partial_paths(kind, proof_suffix, event_suffix) -> None:
+    proof = _folder_move_event()
+    proof.details_json["prior_full_path"] += proof_suffix
+    rows = [
+        _folder_move_event(id=11, kind=kind, relative_path=None,
+                           full_path="/media/Old/ep01.mkv" + event_suffix, details_json={}),
+        proof,
+    ]
+
+    result = _recent_events_by_info_hash(_events_db(rows), [1])
+
+    assert result[proof.info_hash].removed_candidates == []
+    # Normalization for comparison does not rewrite the historical receipt.
+    assert proof.details_json["prior_full_path"] == "/media/Old/ep01.mkv" + proof_suffix
+
+
+@pytest.mark.parametrize("invalid_details", [
+    {},
+    {"content_hash": ""},
+    {"prior_info_hash": ""},
+    {"prior_info_hash": "ab" * 20},
+    {"hash_algo": "sha256"},
+    {"prior_relative_path": "Old/other.mkv"},
+    {"prior_relative_path": "../Old/ep01.mkv"},
+])
+def test_recent_events_ignores_incomplete_relocation_proof(invalid_details) -> None:
+    proof = _folder_move_event()
+    proof.details_json = {**proof.details_json, **invalid_details} if invalid_details else {}
+    rows = [
+        proof,
+        _folder_move_event(id=9, kind="removed", relative_path="Old/ep01.mkv",
+                           full_path="/media/Old/ep01.mkv", details_json={}),
+    ]
+
+    result = _recent_events_by_info_hash(_events_db(rows), [1])
+
+    assert result[proof.info_hash].removed_candidates == [
+        ("Old/ep01.mkv", "/media/Old/ep01.mkv", "removed")
+    ]
+
+
+def test_relocation_matching_requires_content_and_same_filename() -> None:
+    from app.services.file_relocations import match_relocations, parse_relocation
+
+    moves = match_relocations(
+        prior_info_hash="cd" * 20,
+        prior_files={"Old/ep01.mkv": "/media/Old/ep01.mkv", "Old/ep02.mkv": None,
+                     "Old/ep03.mkv": None, "Old/ep04.mkv": None},
+        prior_hashes={"Old/ep01.mkv": "aa", "Old/ep02.mkv": "bb", "Old/ep03.mkv": "cc"},
+        current_paths={"New/ep01.mkv", "New/ep02.mkv", "New/renamed.mkv", "New/ep04.mkv"},
+        current_hashes={"New/ep01.mkv": "aa", "New/ep02.mkv": "different",
+                        "New/renamed.mkv": "cc", "New/ep04.mkv": "dd"},
+        current_full_paths={"New/ep01.mkv": "/media/New/ep01.mkv"},
+    )
+
+    assert set(moves) == {"New/ep01.mkv"}
+    proof = moves["New/ep01.mkv"]
+    assert proof.prior_relative_path == "Old/ep01.mkv"
+    assert parse_relocation(dict(kind="relocated", relative_path=proof.relative_path,
+                                 full_path=proof.full_path, details_json=proof.details)) == proof
+
+
+def test_relocation_matching_reserves_exact_paths_and_rejects_ambiguous_duplicates() -> None:
+    from app.services.file_relocations import match_relocations
+
+    moves = match_relocations(
+        prior_info_hash="cd" * 20,
+        prior_files={"Keep/ep01.mkv": None, "Old/ep02.mkv": None, "Old-copy/ep02.mkv": None,
+                     "Old/ep03.mkv": None},
+        prior_hashes={"Keep/ep01.mkv": "aa", "Old/ep02.mkv": "bb", "Old-copy/ep02.mkv": "bb",
+                      "Old/ep03.mkv": "cc"},
+        current_paths={"Keep/ep01.mkv", "New/ep01.mkv", "New/ep02.mkv", "New/ep03.mkv", "Copy/ep03.mkv"},
+        current_hashes={"Keep/ep01.mkv": "changed", "New/ep01.mkv": "aa", "New/ep02.mkv": "bb",
+                        "New/ep03.mkv": "cc", "Copy/ep03.mkv": "cc"},
+        current_full_paths={},
+    )
+
+    assert moves == {}
 
 
 def test_build_file_rows_checking_only_with_active_hash_job(monkeypatch) -> None:
@@ -1281,6 +1448,35 @@ def test_filter_removed_candidates_drops_ds_store(tmp_path, monkeypatch) -> None
         files,  # type: ignore[arg-type]
     )
     assert all(not str(p).endswith(".DS_Store") for _, p, *_rest in filtered if p)
+
+
+@pytest.mark.parametrize("has_root", [True, False])
+def test_filter_removed_candidates_hides_recorded_fuse_files(tmp_path, monkeypatch, has_root) -> None:
+    from app.services.releases_view import _filter_removed_candidates
+
+    show = tmp_path / "Show"
+    show.mkdir()
+    monkeypatch.setattr("app.services.releases_view.resolve_media_root", lambda: tmp_path)
+    monkeypatch.setattr(
+        "app.services.releases_view.resolve_orphan_scan_root",
+        lambda **_kwargs: show if has_root else None,
+    )
+    # Старые события остаются в БД даже после исчезновения временных файлов.
+    hidden = show / ".fuse_hidden0001638400000087"
+    removed = ("Show/old.mkv", str(show / "old.mkv"), "removed")
+    orphan = (str(hidden), str(hidden), "orphan")
+    relative = ("Show/.fuse_hidden123", None, "removed")
+    relative_with_full = ("Show/.fuse_hidden456", str(show / ".fuse_hidden456"), "removed")
+    ordinary = ("Show/episode.fuse_hidden.mkv", str(show / "episode.fuse_hidden.mkv"), "removed")
+
+    filtered = _filter_removed_candidates(
+        [orphan, relative, relative_with_full, removed, ordinary],
+        [SimpleNamespace(relative_path="Show/ep01.mkv", full_path=str(show / "ep01.mkv"))],
+    )
+    assert filtered == [removed, ordinary]
+    rows = _build_file_rows(files=[], events_by_path={}, removed_candidates=filtered)
+    assert {row.relative_path for row in rows} == {removed[0], ordinary[0]}
+    assert all(row.status == "removed" for row in rows)
 
 
 def test_info_hashes_with_active_hash_job() -> None:

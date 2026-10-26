@@ -70,6 +70,20 @@ def test_find_orphan_files_skips_known(tmp_path: Path) -> None:
     assert keep.resolve() not in found
 
 
+def test_find_orphan_files_skips_fuse_hidden_media(tmp_path: Path) -> None:
+    media = tmp_path / "anilibria"
+    media.mkdir()
+    hidden = media / ".fuse_hidden0001638400000087.mkv"
+    orphan = media / "gone.mkv"
+    hidden.write_bytes(b"open deleted media")
+    orphan.write_bytes(b"orphan")
+
+    found = find_orphan_files(media_root=media, known=set())
+
+    assert found == [orphan.resolve()]
+    assert hidden.is_file()
+
+
 def test_find_junk_files_detects_ds_store_and_appledouble(tmp_path: Path) -> None:
     media = tmp_path / "anilibria"
     show = media / "Show"
@@ -90,6 +104,19 @@ def test_find_junk_files_detects_ds_store_and_appledouble(tmp_path: Path) -> Non
     assert real.resolve() not in junk
 
 
+def test_find_junk_files_skips_fuse_hidden(tmp_path: Path) -> None:
+    media = tmp_path / "anilibria"
+    junk_dir = media / "Show" / "__MACOSX"
+    junk_dir.mkdir(parents=True)
+    hidden = junk_dir / ".fuse_hidden0001638400000087"
+    ds = junk_dir / ".DS_Store"
+    hidden.write_bytes(b"open deleted media")
+    ds.write_bytes(b"junk")
+
+    assert find_junk_files(media_root=media) == [ds.resolve()]
+    assert hidden.is_file()
+
+
 def test_find_junk_dirs_detects_macosx(tmp_path: Path) -> None:
     media = tmp_path / "anilibria"
     junk_dir = media / "Show" / "__MACOSX"
@@ -97,6 +124,23 @@ def test_find_junk_dirs_detects_macosx(tmp_path: Path) -> None:
     (junk_dir / "x").write_bytes(b"1")
     found = find_junk_dirs(media_root=media)
     assert junk_dir.resolve() in found
+
+
+def test_find_junk_dirs_preserves_fuse_hidden_descendants(tmp_path: Path) -> None:
+    media = tmp_path / "anilibria"
+    protected = media / "Show" / "__MACOSX"
+    nested_junk = protected / "@eaDir"
+    nested_junk.mkdir(parents=True)
+    hidden = nested_junk / ".fuse_hidden0001638400000087"
+    hidden.write_bytes(b"open deleted media")
+    ordinary_junk = media / "Other" / "__MACOSX"
+    ordinary_junk.mkdir(parents=True)
+    (ordinary_junk / "x").write_bytes(b"junk")
+
+    found = find_junk_dirs(media_root=media)
+
+    assert found == [ordinary_junk.resolve()]
+    assert hidden.is_file()
 
 
 def test_find_empty_dirs_deepest_first(tmp_path: Path) -> None:
