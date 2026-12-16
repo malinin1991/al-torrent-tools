@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import os
 import threading
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
@@ -170,6 +172,96 @@ def upsert_disk_hash(
     row = db.scalar(select(DiskFileHash).where(DiskFileHash.full_path == full_path).limit(1))
     if row is not None:
         db.refresh(row)
+    return result
+
+
+def hash_file_against_torrent(
+    db: Session, *, torrent_bytes: bytes, info_hash: str, relative_path: str,
+    full_paths: dict[str, str | None], media_root: Path,
+) -> HashResult | None:
+    """MKV и .!qB сосуществуют. Проверяем обычный файл по всем его кускам v1.
+
+    На границах нужны байты соседних файлов в порядке списка info.files.
+    BLAKE3 считаем за то же чтение, только по байтам целевого файла.
+    Непроверенные данные не должны перезаписывать сохранённый хеш.
+    """
+    from app.services.qbittorrent import _decode_bencode, torrent_info_hash
+    from app.services.torrent_files_meta import (
+        QB_INCOMPLETE_SUFFIX, is_under_media_root, normalize_rel_path, parse_torrent_file_list,
+    )
+
+    if torrent_info_hash(torrent_bytes) != info_hash:
+        return None
+    root, _ = _decode_bencode(torrent_bytes)
+    info = root[b"info"]
+    length, pieces = info.get(b"piece length"), info.get(b"pieces")
+    if not isinstance(length, int) or length <= 0 or not isinstance(pieces, bytes):
+        return None
+    files = parse_torrent_file_list(torrent_bytes)
+    entries = info.get(b"files", [info])
+    if not isinstance(entries, list) or len(files) != len(entries) or any(f.size < 0 for f in files):
+        return None
+    total = sum(f.size for f in files)
+    if len(pieces) != 20 * ((total + length - 1) // length):
+        return None
+    targets = [f for f in files if normalize_rel_path(f.relative_path) == relative_path]
+    if len(targets) != 1 or not targets[0].size:
+        return None
+    target = targets[0]
+    start = sum(f.size for f in files[:target.file_index])
+    piece = start // length
+    pos = piece * length
+    end = min(total, ((start + target.size + length - 1) // length) * length)
+    digest, chunk_hash = blake3.blake3(), hashlib.sha1()
+    offset = 0
+    target_path = target_stat = None
+    for entry in files:
+        if pos >= end:
+            break
+        begin = offset
+        offset += entry.size
+        if offset <= pos:
+            continue
+        full = full_paths.get(normalize_rel_path(entry.relative_path))
+        if not full:
+            return None
+        path = Path(full).resolve()
+        if path.name.endswith(QB_INCOMPLETE_SUFFIX) or not is_under_media_root(path, media_root=media_root):
+            return None
+        if not path.is_file() or path.stat().st_size != entry.size:
+            return None
+        with path.open("rb") as stream:
+            if entry == target:
+                target_path, target_stat = path, os.fstat(stream.fileno())
+            stream.seek(pos - begin)
+            while pos < min(offset, end):
+                boundary = min((piece + 1) * length, end)
+                data = stream.read(min(1024 * 1024, min(offset, boundary) - pos))
+                if not data:
+                    return None
+                chunk_hash.update(data)
+                if entry == target:
+                    digest.update(data)
+                pos += len(data)
+                if pos == boundary:
+                    if chunk_hash.digest() != pieces[20 * piece:20 * (piece + 1)]:
+                        return None
+                    piece += 1
+                    chunk_hash = hashlib.sha1()
+    if pos != end or target_path is None or target_stat is None:
+        return None
+    stat = target_path.stat()
+    if (
+        not os.path.samestat(stat, target_stat)
+        or stat.st_mtime_ns != target_stat.st_mtime_ns
+        or stat.st_size != target.size
+    ):
+        return None
+    result = _apply_hash_row(
+        db, full_path=str(target_path), size=stat.st_size, mtime=stat.st_mtime,
+        content_hash=digest.hexdigest(), hashed=True,
+    )
+    db.commit()
     return result
 
 

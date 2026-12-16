@@ -12,7 +12,7 @@ from typing import Literal, Sequence
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.db.models import DiskFileHash, Job, Release, ReleaseMember, TorrentArchive, TorrentFile
+from app.db.models import DiskFileHash, Release, ReleaseMember, TorrentArchive, TorrentFile
 from app.services.file_tracker import UI_STATUS_CHECKING, file_status_for_ui
 from app.services.torrent_qb_meta import resolve_anilibria_site_url
 from app.services.hevc_pairing import (
@@ -26,7 +26,10 @@ from app.services.hevc_pairing import (
     overdue_hours_past_sla,
     rip_family_key,
 )
-from app.services.job_runner import STATUS_PENDING, STATUS_RUNNING
+from app.services.job_runner import (
+    STATUS_CANCELLED, STATUS_FAILED, STATUS_PARTIAL, STATUS_PENDING, STATUS_RUNNING,
+    STATUS_STOPPING, latest_hash_jobs,
+)
 from app.utils.datetime_fmt import utcnow
 
 TELEGRAM_TEXT_LIMIT = 4096
@@ -323,6 +326,10 @@ def _current_avc_has_checking(
     info_hash = str(current_avc.info_hash or "").strip().lower()
     current_files = files_by_version.get(_archive_file_key(current_avc), [])
     for row in current_files:
+        # Остаток .!qB у явно невыбранного файла не задерживает сводку.
+        # Неполные сведения о приоритетах обрабатываются статусом partial задания.
+        if getattr(row, "selected", True) is False:
+            continue
         full_path = str(getattr(row, "full_path", None) or "")
         disk_hash = disk_hashes_by_path.get(full_path)
         status = file_status_for_ui(
@@ -423,17 +430,19 @@ def _file_state_by_release(
         if int(row.id) in current_archive_ids and row.info_hash
     }
     active_hashes: set[str] = set()
+    incomplete_hashes: set[str] = set()
     if current_hashes:
-        jobs = db.scalars(
-            select(Job).where(
-                Job.type == "hash_torrent",
-                Job.status.in_((STATUS_PENDING, STATUS_RUNNING)),
-            )
-        ).all()
+        jobs = latest_hash_jobs(
+            db, hashes=current_hashes,
+            statuses=(STATUS_PENDING, STATUS_RUNNING, STATUS_STOPPING,
+                      STATUS_PARTIAL, STATUS_FAILED, STATUS_CANCELLED),
+        )
         for job in jobs:
             params = job.params_json if isinstance(getattr(job, "params_json", None), dict) else {}
             info_hash = str(params.get("info_hash") or "").strip().lower()
-            if info_hash in current_hashes:
+            if job.status in {STATUS_PARTIAL, STATUS_FAILED, STATUS_CANCELLED}:
+                incomplete_hashes.add(info_hash)
+            else:
                 active_hashes.add(info_hash)
 
     current_file_paths = {
@@ -447,13 +456,21 @@ def _file_state_by_release(
             select(DiskFileHash).where(DiskFileHash.full_path.in_(current_file_paths))
         ).all()
         disk_hashes_by_path = {str(row.full_path): row for row in disk_hashes}
-    return _aggregate_file_state(
+    changes, checking = _aggregate_file_state(
         archives,
         files,
         items,
         active_hashes=active_hashes,
         disk_hashes_by_path=disk_hashes_by_path,
     )
+    # Inventory может уже снять .!qB overlay. До успешного hash-settle
+    # provisional ok пропущенных файлов ещё не подтверждает совпадение.
+    checking.update(
+        int(row.release_id) for row in archives
+        if int(row.id) in current_archive_ids
+        and str(row.info_hash or "").strip().lower() in incomplete_hashes
+    )
+    return changes, checking
 
 
 def query_hevc_statuses(

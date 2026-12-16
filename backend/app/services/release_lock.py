@@ -4,10 +4,21 @@ from contextlib import contextmanager
 from sqlalchemy import text
 
 
+class ReleaseBusy(RuntimeError):
+    """Другой обработчик уже владеет релизом."""
+
+
 @contextmanager
 def release_lock(db, release_id):
     bind = db.get_bind()
     if bind.dialect.name != "postgresql":
+        yield
+        return
+    # Ongoing начинает защиту до prefetch. Повторный вход внутри processor
+    # той же Session не требует второго соединения и повторного advisory lock.
+    info = getattr(db, "info", {})
+    key = ("altt.release_lock", int(release_id))
+    if key in info:
         yield
         return
     # Отдельное соединение: многочисленные commit processor не освобождают lock.
@@ -24,10 +35,12 @@ def release_lock(db, release_id):
             connection.invalidate()
             raise
         if not locked:
-            raise RuntimeError(f"Релиз {release_id} уже синхронизируется; повтор в следующем обходе")
+            raise ReleaseBusy(f"Релиз {release_id} уже синхронизируется; повтор в следующем обходе")
+        info[key] = True
         try:
             yield
         finally:
+            del info[key]
             try:
                 connection.execute(text("SELECT pg_advisory_unlock(1937006964, :rid)"), {"rid": int(release_id)})
                 connection.commit()

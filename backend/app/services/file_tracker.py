@@ -24,7 +24,7 @@ from app.db.models import (
     TorrentFile,
     TrackedRelease,
 )
-from app.services.file_hasher import clamp_hash_workers, hash_paths_parallel
+from app.services.file_hasher import clamp_hash_workers, hash_file_against_torrent, hash_paths_parallel
 from app.services.file_relocations import (
     KIND_RELOCATED,
     FileRelocation,
@@ -35,6 +35,7 @@ from app.services.file_relocations import (
 from app.services.hevc_pairing import classify_archive_codec, rip_family_key
 from app.services.torrent_archive import TorrentArchiveService
 from app.services.torrent_files_meta import (
+    QB_INCOMPLETE_SUFFIX,
     complete_path_for,
     extract_qb_content_path,
     extract_qb_file_priorities,
@@ -51,7 +52,6 @@ from app.services.torrent_files_meta import (
     resolve_full_path,
     resolve_media_root,
 )
-from app.services.qbittorrent import ensure_announce_passkey
 from app.services.runtime_settings import get_setting_value
 
 logger = logging.getLogger(__name__)
@@ -111,6 +111,7 @@ class TrackTorrentResult:
     has_prior_version: bool = False
     prior_info_hash: str | None = None
     prior_archive_id: int | None = None
+    unverified: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -137,6 +138,7 @@ class _CompositionSync:
     prior_archive_id: int | None = None
     ui_transitions: list[UiStatusTransition] = field(default_factory=list)
     relocations: dict[str, FileRelocation] = field(default_factory=dict)
+    progress_by_index: dict[int, float] = field(default_factory=dict)
 
 
 class FileTrackerService:
@@ -151,15 +153,21 @@ class FileTrackerService:
         self._db.add(JobLog(job_id=self._job_id, level=level, message=message))
         self._db.commit()
 
-    def _apply_hash_checking_overlay(self, rows: list[TorrentFile], *, active: bool) -> None:
-        """Overlay is_checking: hash_torrent идёт → true; иначе .!qB (progress master — inventory/probe).
+    def _apply_hash_checking_overlay(
+        self, rows: list[TorrentFile], *, active: bool, progress: dict[int, float] | None = None,
+    ) -> None:
+        """На время хеширования is_checking=True, затем учитываем .!qB и progress master.
 
         Sticky ui_status не трогаем. При снятии overlay обновляем media_present с диска.
         """
         now = utcnow()
         media_root = resolve_media_root()
         for row in rows:
-            wanted = True if active else checking_flag_from_path(getattr(row, "full_path", None))
+            wanted = active or checking_flag_from_sources(
+                getattr(row, "full_path", None),
+                qb_progress=progress.get(row.file_index) if progress else None,
+                selected=bool(getattr(row, "selected", True)),
+            )
             dirty = apply_checking_flag(row, wanted)
             if not active:
                 if apply_media_present(
@@ -280,11 +288,6 @@ class FileTrackerService:
         rows_by_rel = {row.relative_path: row for row in rows}
         current_paths = set(rows_by_rel)
         current_full_paths = {row.relative_path: row.full_path for row in rows}
-        # Не подтверждаем перенос по файлу, который qB ещё качает/проверяет.
-        relocation_eligible = {
-            row.relative_path for row in rows
-            if not bool(getattr(row, "is_checking", False))
-        }
         # Пока идёт hash_torrent — overlay «проверка» в БД (UI/HEVC без обхода диска).
         self._apply_hash_checking_overlay(rows, active=True)
 
@@ -312,83 +315,37 @@ class FileTrackerService:
                 self._db, prior_hash=prior_hash or "", prior_files=prior_files,
                 exclude_disk_paths=new_fulls,
             )
-        to_hash: list[Path] = []
-        path_to_rel: dict[str, str] = {}
-        for row in rows:
-            if hash_selected_only and not row.selected:
-                continue
-            if not row.full_path:
-                continue
-            path = Path(row.full_path)
-            if not path_exists_including_incomplete(path):
-                hash_phase_changes.append(
-                    FileChange(
-                        kind=KIND_MISSING,
-                        relative_path=row.relative_path,
-                        full_path=row.full_path,
-                    )
-                )
-                continue
-            if not path.is_file():
-                # Качается (.!qB) — не missing, не хешируем
-                continue
-            if not is_under_media_root(path, media_root=media_root):
-                self._log(f"Путь вне media root, пропуск хеша: {path}", "warning")
-                continue
-
-            try:
-                full = str(path.resolve())
-            except OSError as exc:
-                self._log(f"хеш пропуск `{path}`: {exc}", "warning")
-                result.errors += 1
-                continue
-            to_hash.append(path)
-            path_to_rel[full] = row.relative_path
-
-        workers = clamp_hash_workers(
-            get_setting_value(self._db, "file_hash_workers", str(settings.file_hash_workers))
-        )
         is_baseline = not has_prior_version
         settled_rels: set[str] = set()
+        progress = dict(getattr(synced, "progress_by_index", {}))
         from app.services.job_runner import JobStopRequested
 
         try:
-            if to_hash:
-                self._log(f"hash_torrent: хеширование files={len(to_hash)}, workers={workers}", "debug")
-                stop_fn = None
-                if self._job_id is not None:
-                    from app.services.job_runner import is_stop_requested
-
-                    job_id = self._job_id
-
-                    def _stop_requested() -> bool:
-                        return is_stop_requested(self._db, job_id)
-
-                    stop_fn = _stop_requested
-                stats = hash_paths_parallel(
-                    self._db,
-                    to_hash,
-                    workers=workers,
-                    log_fn=lambda msg: self._log(msg, "info"),
-                    should_stop=stop_fn,
-                )
-                result.hashed = stats["hashed"]
-                result.gated = stats["gated"]
-                result.errors += stats.get("errors", 0)
-                if stats.get("stopped"):
-                    self._log("hash_torrent: остановка по запросу (прогресс хешей сохранён)", "warning")
-                    raise JobStopRequested()
+            path_to_rel, verified_neighbors = self._hash_selected_files(
+                rows, result, prepared=prepared, media_root=media_root,
+                selected_only=hash_selected_only, progress=progress, full_paths=current_full_paths,
+            )
+            for rel, reason in result.unverified.items():
+                if reason == "missing":
+                    hash_phase_changes.append(FileChange(
+                        kind=KIND_MISSING, relative_path=rel, full_path=current_full_paths[rel],
+                    ))
             hashed_rows = {
                 rel: self._db.scalar(
                     select(DiskFileHash).where(DiskFileHash.full_path == full).limit(1)
                 )
                 for full, rel in path_to_rel.items()
             }
-            current_hashes = {
-                rel: content for full, rel in path_to_rel.items()
-                if rel in relocation_eligible
-                and (content := self._verified_relocation_hash(hashed_rows[rel], full))
-            }
+            # После ошибки чтения в disk_file_hashes может остаться хеш старого файла.
+            current_hashes = {}
+            for full, rel in path_to_rel.items():
+                content = self._verified_content_hash(
+                    hashed_rows[rel], full, rows_by_rel[rel], verified_neighbors.get(rel),
+                )
+                if content:
+                    current_hashes[rel] = content
+                else:
+                    result.unverified[rel] = "stale_or_missing_hash"
             confirmed: dict[str, FileRelocation] = {}
             if prior_hash:
                 confirmed = match_relocations(
@@ -442,12 +399,10 @@ class FileTrackerService:
             for rel, proof in relocations.items():
                 prior_hash_by_rel[rel] = proof.content_hash
 
-            for full, rel in path_to_rel.items():
+            for rel, new_content in current_hashes.items():
+                full = current_full_paths[rel]
                 new_row = hashed_rows[rel]
-                new_content = (new_row.content_hash if new_row else None) or ""
-                file_row = rows_by_rel.get(rel)
-                if file_row is None:
-                    continue
+                file_row = rows_by_rel[rel]
                 # ok/changed только vs хеш prior-версии. Без prior — не сравниваем с диском.
                 prior_content = (
                     (prior_hash_by_rel.get(rel) or "") if has_prior_version else ""
@@ -513,7 +468,7 @@ class FileTrackerService:
                     ),
                 )
         except JobStopRequested:
-            self._apply_hash_checking_overlay(rows, active=False)
+            self._apply_hash_checking_overlay(rows, active=False, progress=progress)
             raise
 
         # Первый торрент: после hash-settle добавления остаются new (финальный статус версии).
@@ -544,11 +499,11 @@ class FileTrackerService:
                 if tr is not None:
                     hash_transitions.append(tr)
             self._db.commit()
-        elif to_hash:
+        elif path_to_rel:
             self._db.commit()
 
-        # После settle: complete без .!qB → false; частичные остаются true.
-        self._apply_hash_checking_overlay(rows, active=False)
+        # После settle оставляем overlay для неполных файлов и progress < 1.
+        self._apply_hash_checking_overlay(rows, active=False, progress=progress)
 
         result.hash_ui_transitions = list(hash_transitions)
         if hash_transitions:
@@ -607,11 +562,11 @@ class FileTrackerService:
         # - чистый baseline (нет prior и не mixed) → сводка «файлы в базе»
         # - prior или mixed (уже были ok/changed) → «изменения файлов» (➕ новый эпизод)
         all_events = list(synced.events) + list(hash_events) + list(relocation_events)
-        # Early sync мог уже записать added без TG — подтянем notified_at IS NULL.
+        # Early sync и неполные проходы уже могли записать изменения без отправки.
         pending = self._unnotified_events(
             torrent_id=torrent_id,
             info_hash=prepared.normalized_hash,
-            kinds={KIND_ADDED, KIND_REMOVED},
+            kinds={KIND_ADDED, KIND_REMOVED, KIND_MODIFIED},
         )
         seen_ids = {ev.id for ev in all_events if getattr(ev, "id", None) is not None}
         for ev in pending:
@@ -622,7 +577,7 @@ class FileTrackerService:
             event for event in all_events
             if event.kind != KIND_RELOCATED and not is_relocated_change(event, relocations)
         ]
-        if notify and all_events:
+        if notify and all_events and not result.unverified:
             self._maybe_notify_telegram(
                 release_id=release_id,
                 torrent_id=torrent_id,
@@ -633,9 +588,132 @@ class FileTrackerService:
             )
         return result
 
+    def _hash_selected_files(
+        self, rows: list[TorrentFile], result: TrackTorrentResult, *,
+        prepared: _PreparedTrack, media_root: Path, selected_only: bool, progress: dict[int, float],
+        full_paths: dict[str, str | None],
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """Дожидаемся только отставших файлов, не повторяя sync и не теряя prior."""
+        from app.services.job_runner import JobStopRequested, is_stop_requested
+        from app.services.qb_inventory import fetch_master_file_progress
+
+        def stopped() -> bool:
+            return self._job_id is not None and is_stop_requested(self._db, self._job_id)
+
+        workers = clamp_hash_workers(
+            get_setting_value(self._db, "file_hash_workers", str(settings.file_hash_workers))
+        )
+        pending = [row for row in rows if not selected_only or row.selected]
+        total = len(pending)
+        skipped = [
+            row.relative_path for row in rows
+            if selected_only and not row.selected and row.relative_path not in result.unverified
+        ]
+        if skipped:
+            self._log(f"hash_torrent: не выбраны на master={len(skipped)} {skipped[:10]!r}")
+        checked: dict[str, str] = {}
+        # Пока читаем большие MKV, qB может закончить переименование других файлов.
+        # Более долгие задержки обрабатывает waiting_slave_retry.
+        for attempt in (1, 2):
+            if not pending:
+                break
+            if stopped():
+                raise JobStopRequested()
+            if attempt == 2 and "progress" in result.unverified.values():
+                progress.update(fetch_master_file_progress(self._db, prepared.normalized_hash) or {})
+
+            batch: dict[str, str] = {}
+            deferred = []
+            for row in pending:
+                rel = row.relative_path
+                full, reason = self._hash_path(row, media_root, progress)
+                if full is None:
+                    result.unverified[rel] = reason
+                    if reason in {"missing", "partial", "qb_neighbor", "size", "progress", "stat_error"}:
+                        deferred.append(row)
+                    continue
+                if full in checked or full in batch:
+                    result.unverified[rel] = "duplicate_path"
+                    continue
+                result.unverified.pop(rel, None)
+                batch[full] = rel
+            pending = deferred
+            if result.unverified:
+                self._log(
+                    f"hash_torrent: проход {attempt}, отложено={len(result.unverified)} "
+                    f"{list(result.unverified.items())[:10]!r}", "warning",
+                )
+            if not batch:
+                continue
+            self._log(f"hash_torrent: хеширование files={len(batch)}, workers={workers}", "debug")
+            stats = hash_paths_parallel(
+                self._db, [Path(full) for full in batch], workers=workers,
+                log_fn=lambda msg: self._log(msg, "info"), should_stop=stopped,
+                progress_total=total, progress_start=result.hashed + result.gated,
+            )
+            result.hashed += stats["hashed"]
+            result.gated += stats["gated"]
+            result.errors += stats.get("errors", 0)
+            if stats.get("stopped"):
+                raise JobStopRequested()
+            checked.update(batch)
+
+        # После второго прохода рядом с MKV может оставаться чужой .!qB.
+        # Даже при progress=1 обычный файл может быть от предыдущей версии.
+        verified_neighbors: dict[str, str] = {}
+        neighbors = [rel for rel, reason in result.unverified.items() if reason == "qb_neighbor"]
+        for rel in neighbors:
+            if stopped():
+                raise JobStopRequested()
+            if full_paths[rel] in checked:
+                result.unverified[rel] = "duplicate_path"
+                continue
+            try:
+                proof = hash_file_against_torrent(
+                    self._db, torrent_bytes=prepared.torrent_bytes, info_hash=prepared.normalized_hash,
+                    relative_path=rel, full_paths=full_paths, media_root=media_root,
+                )
+            except (OSError, ValueError) as exc:
+                self._log(f"hash_torrent: не удалось проверить куски {rel}: {exc}", "warning")
+                continue
+            if proof is not None:
+                checked[proof.full_path] = rel
+                verified_neighbors[rel] = proof.content_hash
+                result.hashed += 1
+                result.unverified.pop(rel)
+                self._log(f"hash_torrent: {rel} совпадает с .torrent при соседнем .!qB")
+        return checked, verified_neighbors
+
     @staticmethod
-    def _verified_relocation_hash(disk: Any, full_path: str) -> str:
-        """Только актуальный BLAKE3 готового файла может доказать перенос."""
+    def _hash_path(
+        row: TorrentFile, media_root: Path, progress: dict[int, float],
+    ) -> tuple[str | None, str]:
+        if not row.full_path:
+            return None, "no_path"
+        if progress and progress.get(row.file_index, 1.0) < 1:
+            return None, "progress"
+        try:
+            path = Path(row.full_path).resolve()
+            if not is_under_media_root(path, media_root=media_root):
+                return None, "outside_root"
+            if not path_exists_including_incomplete(path):
+                return None, "missing"
+            if not path.is_file() or path.name.endswith(QB_INCOMPLETE_SUFFIX):
+                return None, "partial"
+            size = getattr(row, "size", None)
+            if size is not None and path.stat().st_size != size:
+                return None, "size"
+            if is_incomplete_path(path):
+                return None, "qb_neighbor"
+            return str(path), ""
+        except OSError:
+            return None, "stat_error"
+
+    @staticmethod
+    def _verified_content_hash(
+        disk: Any, full_path: str, file: TorrentFile, verified_neighbor: str | None = None,
+    ) -> str:
+        """Для сравнения версий и переноса нужен актуальный BLAKE3 готового файла."""
         if disk is None or getattr(disk, "hash_algo", None) != "blake3":
             return ""
         content = getattr(disk, "content_hash", None)
@@ -643,10 +721,16 @@ class FileTrackerService:
             return ""
         path = Path(full_path)
         try:
-            if not path.is_file() or is_incomplete_path(path):
+            if not path.is_file() or path.name.endswith(QB_INCOMPLETE_SUFFIX):
+                return ""
+            if verified_neighbor is not None and content != verified_neighbor:
+                return ""
+            if verified_neighbor is None and is_incomplete_path(path):
                 return ""
             stat = path.stat()
             if disk.size != stat.st_size or disk.mtime != stat.st_mtime:
+                return ""
+            if getattr(file, "size", None) is not None and file.size != stat.st_size:
                 return ""
         except OSError:
             return ""
@@ -1252,8 +1336,11 @@ class FileTrackerService:
                 .order_by(TorrentArchive.id.desc())
                 .limit(1)
             )
-        if archive is not None and not archive.api_present:
-            self._log(f"hash_torrent: пропуск {normalized_hash[:12]}… — api_present=false", "debug")
+        if archive is not None and (
+            not archive.api_present or archive.superseded
+            or archive.torrent_id != torrent_id or archive.info_hash.lower() != normalized_hash
+        ):
+            self._log(f"hash_torrent: пропуск {normalized_hash[:12]}… — версия больше не актуальна", "debug")
             return _PreparedTrack(
                 normalized_hash=normalized_hash,
                 torrent_bytes=b"",
@@ -1355,8 +1442,12 @@ class FileTrackerService:
                 relative_path=rel_norm,
             )
             selected = True
-            if priorities:
-                selected = priorities.get(meta.file_index, 0) > 0
+            if priorities is None or (priorities and meta.file_index not in priorities):
+                # Неполный ответ qB не доказывает priority=0.
+                selected = False
+                result.unverified[rel_norm] = "unknown_priority"
+            elif priorities:
+                selected = priorities[meta.file_index] > 0
             full_path: str | None = None
             if save_path or content_path:
                 resolved = resolve_full_path(
@@ -1603,6 +1694,7 @@ class FileTrackerService:
             prior_archive_id=prior_archive_id,
             ui_transitions=ui_transitions,
             relocations=relocations,
+            progress_by_index=progress_by_index,
         )
 
     def _find_orphans_under_root(
@@ -1828,7 +1920,7 @@ class FileTrackerService:
 
     def _qb_paths_and_priorities(
         self, info_hash: str
-    ) -> tuple[str | None, str | None, dict[int, int], dict[int, float]]:
+    ) -> tuple[str | None, str | None, dict[int, int] | None, dict[int, float]]:
         master = self._db.scalar(
             select(QbClient).where(QbClient.role == "master", QbClient.enabled.is_(True)).limit(1)
         )
@@ -1852,7 +1944,8 @@ class FileTrackerService:
             qb_files = qb.torrents_files(torrent_hash=info_hash)
             priorities = extract_qb_file_priorities(qb_files)
             progress = extract_qb_file_progress(qb_files)
-            return save_path, content_path, priorities, progress
+            # Путь получен, но клиент не подтвердил выбор ни одного файла.
+            return save_path, content_path, priorities or None, progress
         except Exception as exc:
             self._log(f"hash_torrent: ошибка qB master: {exc}", "warning")
             return None, None, {}, {}
@@ -1947,6 +2040,8 @@ def update_api_present_for_release(
     db: Session,
     release_id: int,
     present_torrent_ids: set[int],
+    *,
+    published: dict[int, str | None] | None = None,
 ) -> dict[str, int]:
     """Актуальные torrent_id → api_present=True; остальные по релизу → False.
 
@@ -1962,7 +2057,8 @@ def update_api_present_for_release(
                 row.api_present = False
                 marked_false += 1
             continue
-        should_present = row.torrent_id in present
+        expected = published.get(row.torrent_id) if published else None
+        should_present = row.torrent_id in present and (not expected or row.info_hash.lower() == expected)
         if bool(row.api_present) == should_present:
             continue
         row.api_present = should_present

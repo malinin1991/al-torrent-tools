@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.db.models import ExtraUrl, JobLog, Setting
 from app.providers.anilibria.client import AniLibriaNotFoundError
+from app.providers.anilibria.sources import complete_torrent_list
 from app.services.ongoing_watch import (
     observe_torrents,
     remove_from_watch,
@@ -21,6 +22,7 @@ from app.services.release_checkpoint import (
 )
 from app.services.runtime_settings import build_anilibria_client
 from app.services.telegram_notify import list_enabled_tracked_releases
+from app.services.release_lock import release_lock
 from app.services.torrent_processor import TorrentProcessor
 from app.services.sync_outcomes import current_outcome, sync_job
 
@@ -227,13 +229,25 @@ async def run_ongoing(db: Session, job_id: int, params: dict[str, Any]) -> None:
                 f"Ongoing: проверка {index}/{total} (id={ref.release_id})",
                 "debug",
             )
-            try:
-                payload = await al_client.get_torrents_for_release(
-                    ref.release_id,
-                    include=list(TorrentProcessor.RELEASE_TORRENTS_INCLUDE),
-                )
-            except AniLibriaNotFoundError:
-                if await _confirm_removed(al_client, ref.release_id):
+            with release_lock(db, ref.release_id):
+                try:
+                    payload = await al_client.get_torrents_for_release(
+                        ref.release_id,
+                        include=list(TorrentProcessor.RELEASE_TORRENTS_INCLUDE),
+                    )
+                except AniLibriaNotFoundError:
+                    if await _confirm_removed(al_client, ref.release_id):
+                        removed += int(remove_from_watch(db, ref.release_id))
+                        _add_log(
+                            db,
+                            job_id,
+                            f"Ongoing: релиз {ref.release_id} удалён из донаблюдения (404)",
+                        )
+                        outcome.release(ref.release_id, status="skipped")
+                        continue
+                    raise
+                torrents = complete_torrent_list(payload, ref.release_id)
+                if not torrents and await _confirm_removed(al_client, ref.release_id):
                     removed += int(remove_from_watch(db, ref.release_id))
                     _add_log(
                         db,
@@ -242,47 +256,36 @@ async def run_ongoing(db: Session, job_id: int, params: dict[str, Any]) -> None:
                     )
                     outcome.release(ref.release_id, status="skipped")
                     continue
-                raise
-            torrents = _validated_items(payload)
-            if not torrents and await _confirm_removed(al_client, ref.release_id):
-                removed += int(remove_from_watch(db, ref.release_id))
-                _add_log(
-                    db,
-                    job_id,
-                    f"Ongoing: релиз {ref.release_id} удалён из донаблюдения (404)",
-                )
-                outcome.release(ref.release_id, status="skipped")
-                continue
-            extended += int(
-                observe_torrents(
-                    db, ref.release_id, [t["id"] for t in torrents], now=utcnow()
-                )
-            )
-            # Markers управляют только обновлением метаданных qB. Торренты проверяем всегда.
-            refresh_meta = not should_skip_unchanged(
-                db, ref.release_id, updated_at=ref.updated_at, fresh_at=ref.fresh_at
-            )
-            try:
-                part = await processor.process_release(
-                    release_id=ref.release_id,
-                    release_alias=ref.alias,
-                    list_updated_at=ref.updated_at,
-                    list_fresh_at=ref.fresh_at,
-                    refresh_qb_meta=refresh_meta,
-                    prefetched_torrents=torrents,
-                )
-            except AniLibriaNotFoundError:
-                # Релиз мог исчезнуть между запросом торрентов и чтением деталей.
-                if await _confirm_removed(al_client, ref.release_id):
-                    removed += int(remove_from_watch(db, ref.release_id))
-                    _add_log(
-                        db,
-                        job_id,
-                        f"Ongoing: релиз {ref.release_id} удалён из донаблюдения (404)",
+                extended += int(
+                    observe_torrents(
+                        db, ref.release_id, [t["id"] for t in torrents], now=utcnow()
                     )
-                    outcome.release(ref.release_id, status="skipped")
-                    continue
-                raise
+                )
+                # Markers управляют только обновлением метаданных qB. Торренты проверяем всегда.
+                refresh_meta = not should_skip_unchanged(
+                    db, ref.release_id, updated_at=ref.updated_at, fresh_at=ref.fresh_at
+                )
+                try:
+                    part = await processor.process_release(
+                        release_id=ref.release_id,
+                        release_alias=ref.alias,
+                        list_updated_at=ref.updated_at,
+                        list_fresh_at=ref.fresh_at,
+                        refresh_qb_meta=refresh_meta,
+                        prefetched_torrents=torrents,
+                    )
+                except AniLibriaNotFoundError:
+                    # Релиз мог исчезнуть между запросом торрентов и чтением деталей.
+                    if await _confirm_removed(al_client, ref.release_id):
+                        removed += int(remove_from_watch(db, ref.release_id))
+                        _add_log(
+                            db,
+                            job_id,
+                            f"Ongoing: релиз {ref.release_id} удалён из донаблюдения (404)",
+                        )
+                        outcome.release(ref.release_id, status="skipped")
+                        continue
+                    raise
             processed += 1
             TorrentProcessor.merge_release_stats(total_stats, part)
             outcome.release(ref.release_id, part)

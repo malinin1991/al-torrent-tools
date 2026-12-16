@@ -8,6 +8,8 @@ from sqlalchemy.orm import Session
 
 from app.db.models import ExtraUrl, JobLog, QbClient, SeenTorrent, TorrentArchive
 from app.providers.anilibria.client import AniLibriaClient
+from app.providers.anilibria.sources import complete_torrent_list
+from app.services.qb_retirement import RetirementPending, ensure_retired, retired_hashes
 from app.services.anilibria_auth import ensure_passkey_stored
 from app.services.sync_outcomes import current_outcome
 from app.services.pipeline import TorrentPipelineService
@@ -38,7 +40,6 @@ from app.services.file_tracker import update_api_present_for_release
 from app.services.torrent_qb_meta import (
     build_qb_torrent_name_from_archive,
     build_qb_torrent_name_from_payloads,
-    build_release_torrents_url,
     extract_release_block_flags,
     extract_release_genres,
     extract_release_members,
@@ -581,7 +582,7 @@ class TorrentProcessor:
         return updated
 
     def _archive_hash_mismatches(self, torrent: dict[str, Any]) -> bool:
-        """True если активный архив есть, но info_hash ≠ API (нужен download, не meta-only)."""
+        """Нужна новая доставка при изменении ID или хеша опубликованной версии."""
         torrent_id = self._to_int(torrent.get("id") or torrent.get("torrent_id"))
         if torrent_id is None:
             return False
@@ -591,7 +592,17 @@ class TorrentProcessor:
             return False
         archive = TorrentArchiveService(self._db)._find_active_archive(torrent_id=torrent_id)
         if archive is None:
-            return False
+            # SeenTorrent дедуплицируется и по хешу. Когда тот же хеш получил
+            # новый ID, старую строку уже сняли с публикации при сверке списка.
+            # save_torrent обновит её с сохранением часов SLA и создастся новый pipeline.
+            if self._active_release_id is None:
+                return False
+            return self._db.scalar(select(TorrentArchive.id).where(
+                TorrentArchive.release_id == self._active_release_id,
+                TorrentArchive.info_hash == api_hash,
+                TorrentArchive.api_present.is_(False),
+                TorrentArchive.superseded.is_(False),
+            ).limit(1)) is not None
         archived = (archive.info_hash or "").strip().lower()
         return bool(archived and archived != api_hash)
 
@@ -1124,7 +1135,7 @@ class TorrentProcessor:
                     self._failure(release_id, exc, torrent_id=torrent_id, info_hash=api_hash, operation="force_load", force_qb_load=True)
                     continue
 
-            if self._retry_targets is not None and api_hash and sanitize_info_hash(torrent_info_hash(torrent_bytes)) != api_hash:
+            if api_hash and sanitize_info_hash(torrent_info_hash(torrent_bytes)) != api_hash:
                 errors += 1
                 self._failure(release_id, "Скачанный файл относится к другой версии; отправка отменена", torrent_id=torrent_id,
                     info_hash=api_hash, operation="force_load", force_qb_load=True)
@@ -1272,19 +1283,21 @@ class TorrentProcessor:
                 release_id,
                 include=list(self.RELEASE_TORRENTS_INCLUDE),
             )
-            from app.jobs.ongoing import _validated_items
-            torrents = _validated_items(torrents_payload)
         else:
-            torrents = prefetched_torrents
+            torrents_payload = prefetched_torrents
+        torrents = complete_torrent_list(torrents_payload, release_id)
+        retirement_wait: RetirementPending | None = None
+        published = {
+            t["id"]: self._normalize_api_info_hash(t.get("info_hash") or t.get("hash"))
+            for t in torrents
+        }
         if self._retry_targets is not None:
             # Never infer presence from a stale standalone torrent card. The full
             # selected-source list is fetched under the same release lock.
             payload = await self._al_client.get_release(release_id)
             source = payload.get("_source", "site")
-            from app.jobs.ongoing import _validated_items
             if prefetched_torrents is not None:
                 raise ValueError("Scoped retry must fetch a fresh complete source list")
-            torrents = _validated_items(torrents_payload)
             selected = []
             matched_targets = []
             outcome = current_outcome(self._db, self._job_id)
@@ -1308,6 +1321,9 @@ class TorrentProcessor:
                 for t in torrents:
                     self._torrent_outcome(release_id, self._to_int(t["id"]), self._normalize_api_info_hash(t.get("info_hash") or t.get("hash")), "processed")
                 return {**self.empty_release_stats(), "total": len(torrents)}
+            if self._retry_operation not in {"meta", "comment", "tags", "rename"}:
+                hashes = retired_hashes(self._db, release_id, published)
+                ensure_retired(self._db, release_id, hashes=hashes)
             if self._retry_operation == "force_load":
                 force = await self._force_load_release_torrents(release_id, release_alias, torrents, release_payload=payload)
                 for t in torrents:
@@ -1320,11 +1336,29 @@ class TorrentProcessor:
                     self._torrent_outcome(release_id, self._to_int(t["id"]), self._normalize_api_info_hash(t.get("info_hash") or t.get("hash")), "processed")
                 return {**self.empty_release_stats(), "total": len(torrents),
                         "comments": meta.get("comments", 0), "tags": meta.get("tags", 0), "renames": meta.get("renames", 0)}
+        else:
+            # До stop публикуем точное состояние архива, в том числе при замене
+            # с тем же ID. Поздний webhook не должен дослать старый хеш даже при сбое stop.
+            self._check_stop()
+            hashes = retired_hashes(self._db, release_id, published)
+            if hashes and release_id in getattr(self._al_client, "source_check_errors", {}):
+                raise RetirementPending(f"Релиз {release_id}, смена источника не проверена")
+            update_api_present_for_release(self._db, release_id, set(published), published=published)
+            try:
+                ensure_retired(self._db, release_id, hashes=hashes, stop_log=self._add_log)
+            except RetirementPending as exc:
+                invalidate_release_checkpoint(self._db, release_id)
+                self._add_log(str(exc), "warning")
+                if not torrents or force_qb_load:
+                    raise
+                # До следующей сверки можно архивировать новые .torrent, но записывать
+                # их в общий каталог через qB рано. Используем штатный waiting_master.
+                retirement_wait = exc
+            else:
+                if hashes:
+                    self._pipeline.cancel_retired(release_id, hashes)
         if not torrents:
-            if self._retry_targets is not None:
-                return self.empty_release_stats()
             self._add_log(f"Релиз {release_id}: торренты не найдены", "debug")
-            update_api_present_for_release(self._db, release_id, set())
             mark_release_processed(
                 self._db,
                 release_id,
@@ -1336,13 +1370,6 @@ class TorrentProcessor:
             return self.empty_release_stats()
 
         fingerprint = torrents_fingerprint(torrents)
-        present_ids: set[int] = set()
-        for torrent in torrents:
-            tid = self._to_int(torrent.get("id") or torrent.get("torrent_id"))
-            if tid is not None:
-                present_ids.add(tid)
-        if self._retry_targets is None:
-            update_api_present_for_release(self._db, release_id, present_ids)
         # Backfill api_created_at из list (в т.ч. already-seen / full_sync), не перекачивая .torrent.
         filled = TorrentArchiveService(self._db).fill_missing_api_created_at(
             release_id, torrents
@@ -1371,6 +1398,8 @@ class TorrentProcessor:
                 break
 
         if all_seen:
+            if retirement_wait:
+                raise retirement_wait
             comments_updated = 0
             tags_updated = 0
             renames_updated = 0
@@ -1489,7 +1518,7 @@ class TorrentProcessor:
                 "warning",
             )
 
-        qb = self._try_connect_master()
+        qb = None if retirement_wait else self._try_connect_master()
         archive_service = TorrentArchiveService(self._db)
         site_url = resolve_anilibria_site_url(self._al_client.base_url)
         category = archive_service._build_category(release_payload)
@@ -1570,7 +1599,7 @@ class TorrentProcessor:
                         "warning",
                     )
                 final_hash = sanitize_info_hash(torrent_info_hash(torrent_bytes))
-                if self._retry_targets is not None and info_hash and final_hash != info_hash:
+                if info_hash and final_hash != info_hash:
                     raise RuntimeError("Скачанный файл относится к другой версии; обработка отменена")
                 pipeline = self._pipeline.create_discovered(final_hash, release_id, torrent_id)
                 self._add_log(
@@ -1594,7 +1623,8 @@ class TorrentProcessor:
                 torrent_payload = {**torrent, "id": torrent_id}
 
                 if qb is None:
-                    self._pipeline.mark_waiting_master(pipeline, self._master_wait_reason)
+                    reason = str(retirement_wait) if retirement_wait else self._master_wait_reason
+                    self._pipeline.mark_waiting_master(pipeline, reason)
                     enqueue_pipeline_telegram_notification(
                         self._db,
                         pipeline,
@@ -1606,7 +1636,7 @@ class TorrentProcessor:
                     self._torrent_outcome(release_id, torrent_id, final_hash, "waiting")
                     self._add_log(
                         f"Торрент {torrent_id} отложен (waiting_master) для релиза {release_id}{alias_text}: "
-                        f"{self._master_wait_reason}",
+                        f"{reason}",
                         "warning",
                     )
                     continue
@@ -1706,6 +1736,9 @@ class TorrentProcessor:
                 self._failure(release_id, exc, torrent_id=torrent_id, info_hash=final_hash)
                 continue
 
+        if retirement_wait:
+            self._failure(release_id, retirement_wait)
+            errors += 1
         errors += stats.get("errors", 0)
         if self._has_release_errors(release_id):
             errors = max(1, errors)

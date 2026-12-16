@@ -32,6 +32,59 @@ class BackofficeReleaseSkipped(Exception):
     """Обычный site-релиз или неподходящая карточка Nova; архив не меняем."""
 
 
+def _check_torrent_page(page, size: int) -> None:
+    """Отсутствие хеша значимо только на единственной полной странице."""
+    if not isinstance(page, dict):
+        raise ValueError("Некорректная пагинация торрентов")
+    links = page.get("links", {})
+    if not isinstance(links, dict) or any(
+        obj.get(k) for obj in (page, links)
+        for k in ("next", "prev", "previous", "next_page_url", "prev_page_url",
+                  "next_page", "has_more", "has_more_pages")
+    ):
+        raise ValueError("Неполный список торрентов")
+    for key, expected in (("current_page", 1), ("page", 1), ("offset", 0), ("count", size), ("total", size)):
+        value = page.get(key, expected)
+        if type(value) is not int or value != expected:
+            raise ValueError("Неполный список торрентов")
+    for key in ("total_pages", "last_page"):
+        value = page.get(key, 1)
+        if type(value) is not int or not (value == 1 or (not size and value == 0)):
+            raise ValueError("Неполный список торрентов")
+    per_page = page.get("per_page", max(1, size))
+    if type(per_page) is not int or per_page < max(1, size):
+        raise ValueError("Неполный список торрентов")
+
+
+def complete_torrent_list(payload, release_id: int) -> list[dict]:
+    """Не теряем признаки неполной страницы при извлечении data."""
+    items = payload
+    if isinstance(payload, dict):
+        lists = [payload[k] for k in ("data", "list", "items", "results") if k in payload]
+        if len(lists) != 1 or payload.get("error") or payload.get("errors") or payload.get("success") is False:
+            raise ValueError("API: ошибка или неоднозначный список торрентов")
+        items = lists[0]
+        meta = payload.get("meta", {})
+        if not isinstance(meta, dict):
+            raise ValueError("Некорректные метаданные списка торрентов")
+        if not isinstance(items, list):
+            raise ValueError("API: ожидался список торрентов")
+        for page in (payload, meta, payload.get("pagination", {}), meta.get("pagination", {})):
+            _check_torrent_page(page, len(items))
+    elif not isinstance(items, list):
+        raise ValueError("API: ожидался список торрентов")
+    seen = set()
+    for item in items:
+        if (not isinstance(item, dict) or type(item.get("id")) is not int or item["id"] <= 0
+                or item["id"] in seen or item.get("release_id", release_id) != release_id):
+            raise ValueError("API: некорректный id или повтор торрента в релизе")
+        if (item.get("hash") and item.get("info_hash")
+                and str(item["hash"]).lower() != str(item["info_hash"]).lower()):
+            raise ValueError("API: противоречивые хеши торрента")
+        seen.add(item["id"])
+    return items
+
+
 class ReleaseSourceClient:
     def __init__(self, public: AniLibriaClient, backoffice: BackofficeClient, db=None):
         self.public = public
@@ -210,11 +263,7 @@ class ReleaseSourceClient:
                     torrents = await self.backoffice.get_torrents_for_release(rid)
             else:
                 torrents = await self.public.get_torrents_for_release(rid)
-                if isinstance(torrents, dict):
-                    torrents = next((torrents[k] for k in ("data", "list", "items", "results") if k in torrents), None)
-            if not isinstance(torrents, list) or any(not isinstance(t, dict) or type(t.get("id")) is not int for t in torrents):
-                raise RuntimeError("Некорректный список торрентов")
-            self._torrents[rid] = torrents
+            self._torrents[rid] = complete_torrent_list(torrents, rid)
         return self._torrents[rid]
 
     async def get_torrent(self, hash_or_id, include=None, exclude=None):

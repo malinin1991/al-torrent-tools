@@ -13,6 +13,7 @@ from app.db.models import JobLog, Setting, TorrentArchive
 from app.services.job_runner import JobStopRequested, is_stop_requested
 from app.services.release_checkpoint import normalize_api_datetime
 from app.services.runtime_settings import build_anilibria_client
+from app.services.release_lock import release_lock
 from app.services.torrent_processor import TorrentProcessor
 from app.services.sync_outcomes import CatalogScan, current_outcome, sync_job
 
@@ -203,12 +204,13 @@ async def run_meta_sync(db: Session, job_id: int, params: dict[str, Any]) -> Non
         if isinstance(raw_alias, str) and raw_alias.strip():
             alias = raw_alias.strip()
 
-    part = await _process_release_or_meta(
-        processor,
-        release_id=release_id,
-        release_alias=alias,
-        torrent_id_filter=torrent_id,
-    )
+    with release_lock(db, release_id):
+        part = await _process_release_or_meta(
+            processor,
+            release_id=release_id,
+            release_alias=alias,
+            torrent_id_filter=torrent_id,
+        )
     current_outcome(db, job_id).release(release_id, part)
     _add_log(
         db,
@@ -319,7 +321,7 @@ async def run_full_meta_sync(db: Session, job_id: int, params: dict[str, Any]) -
                     job_id,
                     f"full_meta_sync: пауза {pause_sec} сек после {processed_releases}"
                     + (f"/{total_releases}" if total_releases is not None else "")
-                    + f" релизов",
+                    + " релизов",
                 )
                 await asyncio.sleep(pause_sec)
         page += 1

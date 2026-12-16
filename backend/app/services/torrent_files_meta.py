@@ -156,10 +156,11 @@ def extract_qb_file_priorities(qb_files: Any) -> dict[int, int]:
         priority = getattr(item, "priority", None)
         if priority is None and isinstance(item, dict):
             priority = item.get("priority")
-        try:
-            priorities[index] = int(priority or 0)
-        except (TypeError, ValueError):
-            continue
+        # Не приводим False, дробные или отрицательные значения к priority=0.
+        if isinstance(priority, str) and priority.isdecimal():
+            priority = int(priority)
+        if type(priority) is int and priority >= 0:
+            priorities[index] = priority
     return priorities
 
 

@@ -371,6 +371,8 @@ HEVC-бот отправляет уведомления о просрочке в
 
 Поля `qb_master_*` / `qb_slave_*` синхронизируются в таблицу `qb_clients` (роли `master`/`slave`).
 
+**После обновления** при полном обходе каждого релиза ALTT автоматически останавливает снятые версии на включённых master и slave, включая накопившиеся архивные раздачи. Файлы и записи клиентов сохраняются. Рекомендуется оставить `.!qB` включённым. При смене этой настройки qB может перезаписать готовые файлы даже после остановки. Подробнее см. [порядок сверки и результаты проверки](docs/QBITTORRENT_FILE_COLLISIONS.md).
+
 Пароли не отдаются через `GET /api/settings` и не отображаются обратно в форме. Поле `password_encrypted` пока хранит пароль в plaintext.
 
 ### Схема master → slave
@@ -379,14 +381,18 @@ HEVC-бот отправляет уведомления о просрочке в
 AniLibria / ongoing
         │
         ▼
+  сверить полный список релиза с архивом
+  остановить снятые версии и проверить все включённые клиенты
+        │
+        ▼
   добавить .torrent в qB master
   pipeline: discovered → master_added
   файл сохранён в архиве data/torrents/{hash}.torrent
 
-  если master лежит:
+  если master недоступен или остановка не подтверждена:
   pipeline: discovered → waiting_master (+ архив)
   worker каждые 5 мин → master ожил?
-    ├─ торрент ещё есть в API (по hash) → добавить в master → master_added
+    ├─ торрент ещё есть в API и старые версии остановлены → master_added
     └─ торрента нет в API → cancelled
         │
         │  master скачивает контент
@@ -419,7 +425,7 @@ AniLibria / ongoing
 
 Если webhook не сработал, есть запасные механики:
 
-1. **Worker ~60 с** — для `master_added` старше `PIPELINE_MASTER_MIN_AGE_MIN`: опрос master по hash; при 100% / seeding → slave; если торрента нет на master → `cancelled`. Тот же интервал для aged `slave_added` → `done` (или `cancelled`, если нет на slave).
+1. **Worker ~60 с** опрашивает master по hash для `master_added` старше `PIPELINE_MASTER_MIN_AGE_MIN`. Для передачи на slave нужно состояние раздачи qB. Прогресс 100% во время загрузки, проверки или перемещения сам по себе недостаточен. Для `slave_added` действует та же проверка перед переходом в `done`. При отсутствии торрента на соответствующем клиенте pipeline переходит в `cancelled` с учётом grace после resume.
 2. **Сверка по расписанию** (по умолчанию каждые 10 мин, `PIPELINE_RECONCILE_INTERVAL_SEC` / настройка в UI; кнопка «Сверить с master» на `/pipeline`) — все pipeline в `master_added` / `master_complete` (ещё нет на slave):
    - загружен на master → досылка на slave;
    - ещё качается / остановлен → ждём callback;

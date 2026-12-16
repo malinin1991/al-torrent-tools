@@ -9,10 +9,11 @@ from sqlalchemy.orm import Session
 from app.db.models import JobLog
 from app.jobs.waiting_master_retry import torrent_still_in_api
 from app.services.anilibria_auth import ensure_passkey_stored
-from app.services.job_runner import JobStopRequested, is_stop_requested
+from app.services.job_runner import JobStopRequested, STATUS_PARTIAL, is_stop_requested, latest_hash_jobs
 from app.services.pipeline import TorrentPipelineService
 from app.services.qbittorrent import (
     ensure_announce_passkey,
+    is_qb_wait_error_text,
     qb_client_wait_message,
     should_wait_for_qb,
     test_qb_connection,
@@ -20,6 +21,7 @@ from app.services.qbittorrent import (
 from app.services.runtime_settings import build_anilibria_client
 
 _STATUS_WAITING_SLAVE = TorrentPipelineService.STATUS_WAITING_SLAVE
+_STATUS_CANCELLED = TorrentPipelineService.STATUS_CANCELLED
 _SLAVE_REACHED = TorrentPipelineService._SLAVE_REACHED
 
 
@@ -41,6 +43,12 @@ def _check_stop(db: Session, job_id: int | None) -> None:
 async def run_waiting_slave_retry(db: Session, job_id: int, params: dict[str, Any]) -> None:
     _ = params
     stats = await retry_waiting_slave_pipelines(db, job_id=job_id)
+    # Финальное переименование на master может запоздать даже до перехода
+    # slave_added → done. Состояние основного pipeline при повторе не меняем.
+    service = TorrentPipelineService(db, job_id=job_id)
+    for job in latest_hash_jobs(db, statuses=(STATUS_PARTIAL,)):
+        _check_stop(db, job_id)
+        service.retry_partial_hash(job)
     db.add(
         JobLog(
             job_id=job_id,
@@ -127,8 +135,13 @@ async def retry_waiting_slave_pipelines(db: Session, *, job_id: int | None = Non
                 torrent_bytes = ensure_announce_passkey(torrent_bytes, al_client.passkey)
 
             updated = pipeline_service.process_completion(pipeline, torrent_bytes)
+            if updated.status == _STATUS_CANCELLED:
+                stats["cancelled"] += 1
+                continue
             if updated.status == _STATUS_WAITING_SLAVE:
                 stats["still_waiting"] += 1
+                if not is_qb_wait_error_text(updated.error):
+                    continue
                 stats["slave_up"] = False
                 break
             if updated.status in _SLAVE_REACHED:

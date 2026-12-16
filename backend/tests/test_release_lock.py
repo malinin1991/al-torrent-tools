@@ -105,3 +105,19 @@ def test_postgres_release_lock_survives_commit_without_idle_transaction(pg_engin
         assert contender.scalar(text("SELECT pg_try_advisory_lock(1937006964, :rid)"), {"rid": release_id})
         contender.execute(text("SELECT pg_advisory_unlock(1937006964, :rid)"), {"rid": release_id})
         contender.commit()
+
+
+def test_nested_prefetch_and_processor_keep_other_session_out(pg_engine):
+    from sqlalchemy.orm import Session
+    from app.services.release_lock import ReleaseBusy
+
+    release_id = uuid4().int & 0x7FFFFFFF
+    with Session(pg_engine) as sync, Session(pg_engine) as webhook:
+        with release_lock(sync, release_id):
+            with release_lock(sync, release_id):
+                sync.commit()
+            with pytest.raises(ReleaseBusy), release_lock(webhook, release_id):
+                pytest.fail("another session entered during release processing")
+        with release_lock(webhook, release_id):
+            with pytest.raises(ReleaseBusy), release_lock(sync, release_id):
+                pytest.fail("stale ownership after previous sync")

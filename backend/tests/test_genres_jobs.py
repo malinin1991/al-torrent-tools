@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 from app.jobs import full_sync as full_sync_mod
 from app.jobs import ongoing as ongoing_mod
+from app.services.qbittorrent import torrent_info_hash
 from app.services.torrent_processor import TorrentProcessor
 
 
@@ -18,8 +19,9 @@ def test_ongoing_passes_tags_on_new_torrent(monkeypatch, prefetched) -> None:
     al = MagicMock()
     al.base_url = "https://anilibria.top"
     al.passkey = "pk"
+    data = b"d8:announce14:http://tracker4:infod4:name8:test.bin6:lengthi1eee"
     al.get_torrents_for_release = AsyncMock(
-        return_value=[{"id": 1, "info_hash": "a" * 40}]
+        return_value=[{"id": 1, "info_hash": torrent_info_hash(data)}]
     )
     al.get_release = AsyncMock(
         return_value={
@@ -30,9 +32,7 @@ def test_ongoing_passes_tags_on_new_torrent(monkeypatch, prefetched) -> None:
             "genres": [{"id": 1, "name": "Комедия"}, {"id": 2, "name": "Романтика"}],
         }
     )
-    al.download_torrent_file = AsyncMock(
-        return_value=b"d8:announce14:http://tracker4:infod4:name8:test.bin6:lengthi1eee"
-    )
+    al.download_torrent_file = AsyncMock(return_value=data)
 
     processor = TorrentProcessor(db=db, job_id=1, client=al)
     # not seen
@@ -85,7 +85,7 @@ def test_ongoing_passes_tags_on_new_torrent(monkeypatch, prefetched) -> None:
     qb_add = MagicMock(return_value=(True, True, True))
     monkeypatch.setattr("app.services.torrent_processor.qb_add_torrent", qb_add)
 
-    kwargs = {"prefetched_torrents": [{"id": 1, "info_hash": "a" * 40}]} if prefetched else {}
+    kwargs = {"prefetched_torrents": [{"id": 1, "info_hash": torrent_info_hash(data)}]} if prefetched else {}
     stats = asyncio.run(processor.process_release(10, "test-show", **kwargs))
     assert al.get_torrents_for_release.await_count == (0 if prefetched else 1)
 

@@ -14,6 +14,7 @@ from app.services.file_tracker import FileTrackerService
 from app.services.hevc_notifications import enqueue_new_release_notification
 from app.services.job_runner import JobStopRequested, is_stop_requested
 from app.services.pipeline import TorrentPipelineService, record_pipeline_event
+from app.services.sync_outcomes import JobPartialFailure
 
 logger = logging.getLogger(__name__)
 
@@ -139,13 +140,17 @@ async def run_hash_torrent(db: Session, job_id: int, params: dict[str, Any]) -> 
     if mediainfo_updated > 0:
         _add_log(db, job_id, f"hash_torrent: заполнено MediaInfo для {mediainfo_updated} файлов")
 
+    unverified = getattr(result, "unverified", {})
+    summary = "готово" if not unverified else f"не проверено={len(unverified)}"
     done_msg = (
-        f"hash_torrent: готово files={result.files_upserted}, "
+        f"hash_torrent: {summary} files={result.files_upserted}, "
         f"hashed={result.hashed}, gated={result.gated}, errors={result.errors}, "
         f"changes: {kinds_text}; ui: new={ui_counts['new']} "
         f"changed={ui_counts['changed']} ok={ui_counts['ok']}"
     )
-    _add_log(db, job_id, done_msg)
+    if unverified:
+        done_msg += f", пропуски: {list(unverified.items())[:10]!r}"
+    _add_log(db, job_id, done_msg, "warning" if unverified else "info")
     if pipeline is not None:
         transitions = [
             {
@@ -161,7 +166,7 @@ async def run_hash_torrent(db: Session, job_id: int, params: dict[str, Any]) -> 
         record_pipeline_event(
             db,
             pipeline.id,
-            event_type="hash_done",
+            event_type="hash_fail" if unverified else "hash_done",
             message=done_msg,
             job_id=job_id,
             details={
@@ -170,6 +175,8 @@ async def run_hash_torrent(db: Session, job_id: int, params: dict[str, Any]) -> 
                 "hashed": result.hashed,
                 "gated": result.gated,
                 "errors": result.errors,
+                "unverified_total": len(unverified),
+                "unverified": dict(list(unverified.items())[:40]),
                 "change_kinds": kinds,
                 "ui_status": ui_counts,
                 "has_prior": bool(getattr(result, "has_prior_version", False)),
@@ -179,8 +186,10 @@ async def run_hash_torrent(db: Session, job_id: int, params: dict[str, Any]) -> 
                 "ui_transitions_total": len(getattr(result, "hash_ui_transitions", None) or []),
             },
         )
-    # Success джоба может означать пустой/частичный проход. Новый релиз объявляем
-    # только после реальной проверки файлов; gate-cache тоже подтверждает хеш.
+    if unverified:
+        # Успешный job блокирует повторную постановку для этого info_hash.
+        raise JobPartialFailure(done_msg)
+    # Новый релиз объявляем только после проверки файлов, включая gate-cache.
     if result.errors == 0 and result.hashed + result.gated > 0:
         if is_stop_requested(db, job_id):
             raise JobStopRequested()

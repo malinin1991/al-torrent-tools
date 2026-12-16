@@ -9,7 +9,7 @@ import uuid
 
 import pytest
 from sqlalchemy import create_engine, select, text
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import sessionmaker
 
 from app.db.models import Job, JobLog
 from app.services import job_runner as module
@@ -58,6 +58,22 @@ def make_job(pg, status='pending', *, old=False):
 def run(pg, runner, job_id):
     with pg() as db:
         return asyncio.run(runner.run_job(db, job_id)).status
+
+
+def test_latest_hash_jobs_filters_status_after_grouping_by_normalized_version(pg):
+    with pg() as db:
+        for key, status in [
+            (" aB ", "partial"), ("ab", "success"),
+            ("bc", "success"), ("BC", "partial"), ("cd", "partial"),
+            ("de", "partial"), ("de", "cancelled"),
+        ]:
+            db.add(Job(type="hash_torrent", status=status, params_json={"info_hash": key}))
+        db.add(Job(type="other", status="success", params_json={"info_hash": "bc"}))
+        db.commit()
+        jobs = module.latest_hash_jobs(db, statuses=("partial",))
+        assert [j.params_json["info_hash"] for j in jobs] == ["BC", "cd"]
+        jobs = module.latest_hash_jobs(db, hashes={"ab", "bc"}, statuses=("partial",))
+        assert [j.params_json["info_hash"] for j in jobs] == ["BC"]
 
 
 def snapshot(pg, job_id):

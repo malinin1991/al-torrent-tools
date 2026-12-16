@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 from app.jobs import full_sync as full_sync_mod
+from app.services.qbittorrent import torrent_info_hash
 from app.services.torrent_processor import TorrentProcessor
 
 
@@ -50,8 +51,8 @@ def test_full_sync_job_passes_force_qb_load(monkeypatch) -> None:
 
 
 def test_process_release_all_seen_force_qb_load_adds_to_both(monkeypatch, tmp_path: Path) -> None:
-    info_hash = "a" * 40
     torrent_bytes = b"d4:infod4:name4:testee"
+    info_hash = torrent_info_hash(torrent_bytes)
     torrent_file = tmp_path / f"{info_hash}.torrent"
     torrent_file.write_bytes(torrent_bytes)
 

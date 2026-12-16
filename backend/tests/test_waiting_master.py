@@ -191,6 +191,7 @@ def test_retry_waiting_master_submits_when_api_ok(monkeypatch) -> None:
     db = MagicMock()
     pipeline = SimpleNamespace(
         id=2,
+        release_id=10,
         info_hash="def456",
         torrent_id=99,
         status=TorrentPipelineService.STATUS_WAITING_MASTER,

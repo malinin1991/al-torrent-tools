@@ -22,6 +22,14 @@ def _encode_str(value: str) -> bytes:
     return f"{len(raw)}:".encode() + raw
 
 
+def _disk_snapshot(path: str | Path, digest: str) -> SimpleNamespace:
+    stat = Path(path).stat()
+    return SimpleNamespace(
+        full_path=str(path), content_hash=digest, hash_algo="blake3",
+        size=stat.st_size, mtime=stat.st_mtime,
+    )
+
+
 def _multi_file_torrent_bytes() -> bytes:
     """Минимальный multi-file .torrent с двумя файлами."""
     # info = {name, files: [{length, path}, ...]}
@@ -225,7 +233,7 @@ def test_enqueue_hash_skips_when_already_success() -> None:
 
     service._enqueue_hash_torrent(pipeline)
 
-    service._hash_torrent_already_done_or_queued.assert_called_once_with("abc123")
+    service._hash_torrent_already_done_or_queued.assert_called_once_with("abc123", torrent_id=20)
     service._add_log.assert_called_once()
     assert "пропуск" in service._add_log.call_args.args[0]
     events = [c.args[0] for c in db.add.call_args_list if isinstance(c.args[0], PipelineEvent)]
@@ -1001,7 +1009,7 @@ def test_uchi_race_early_sync_then_prior_then_hash_settle(
     for rel in paths:
         p = media / rel
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(b"body:" + rel.encode())
+        p.write_bytes(b"x")  # Совпадает с length=1 в тестовом .torrent.
 
     db = MagicMock()
     db.scalars.return_value.all.return_value = list(existing.values())
@@ -1072,7 +1080,7 @@ def test_uchi_race_early_sync_then_prior_then_hash_settle(
             params = []
         for val in params:
             if isinstance(val, str) and val in new_hashes:
-                return SimpleNamespace(content_hash=new_hashes[val], full_path=val)
+                return _disk_snapshot(val, new_hashes[val])
         return None
 
     db2.scalar.side_effect = scalar_for_path
@@ -1386,6 +1394,7 @@ def test_baseline_disk_mismatch_stays_new_not_changed(
     full.parent.mkdir(parents=True)
     full.write_bytes(b"new-body")
     row = SimpleNamespace(
+        info_hash=info_hash, release_id=2,
         relative_path=rel,
         selected=True,
         full_path=str(full.resolve()),
@@ -1393,7 +1402,8 @@ def test_baseline_disk_mismatch_stays_new_not_changed(
     )
     db = MagicMock()
     db.scalars.return_value.all.return_value = [row]
-    db.scalar.return_value = SimpleNamespace(content_hash="new-hash", full_path=str(full.resolve()))
+    db.scalar.return_value = _disk_snapshot(full.resolve(), "new-hash")
+    db.get.return_value = None
     service = FileTrackerService(db)
     monkeypatch.setattr(
         service,
@@ -2668,6 +2678,7 @@ def test_track_lv999_version_bump_hash_settle(
         full = media / rel
         full.write_bytes(b"body:" + rel.encode())
         rows_by_rel[rel] = SimpleNamespace(
+            info_hash=info_hash, release_id=2,
             relative_path=rel,
             selected=True,
             full_path=str(full.resolve()),
@@ -2686,6 +2697,7 @@ def test_track_lv999_version_bump_hash_settle(
 
     db = MagicMock()
     db.scalars.return_value.all.return_value = list(rows_by_rel.values())
+    db.get.return_value = None
 
     def scalar_for_path(stmt=None, **_k):  # noqa: ANN001
         try:
@@ -2694,7 +2706,7 @@ def test_track_lv999_version_bump_hash_settle(
             params = []
         for val in params:
             if isinstance(val, str) and val in new_hashes:
-                return SimpleNamespace(content_hash=new_hashes[val], full_path=val)
+                return _disk_snapshot(val, new_hashes[val])
         return None
 
     db.scalar.side_effect = scalar_for_path
@@ -3438,12 +3450,14 @@ def _run_track_settle(
     full.write_bytes(b"data")
 
     file_row = SimpleNamespace(
+        info_hash=info_hash, release_id=2,
         relative_path=rel, selected=True, full_path=str(full), ui_status=initial_status
     )
     db = MagicMock()
+    db.get.return_value = None
     db.scalars.return_value.all.return_value = [file_row]
     # DiskFileHash после хеширования (prior hashes — отдельно через _prior_version_hashes).
-    db.scalar.side_effect = lambda *a, **k: SimpleNamespace(content_hash=new_hash)
+    db.scalar.side_effect = lambda *a, **k: _disk_snapshot(full, new_hash)
 
     service = FileTrackerService(db)
     monkeypatch.setattr(
@@ -4302,7 +4316,7 @@ def test_track_clean_baseline_after_early_ok_settles_all_new(
     monkeypatch.setattr("app.services.file_tracker.resolve_media_root", lambda: media)
     monkeypatch.setattr(
         "app.services.file_tracker.hash_paths_parallel",
-        lambda paths, *_a, **_k: {"hashed": len(paths), "gated": 0, "errors": 0, "stopped": False},
+        lambda _db, paths, **_k: {"hashed": len(paths), "gated": 0, "errors": 0, "stopped": False},
     )
     monkeypatch.setattr(service, "_filter_duplicate_changes", lambda **_k: [])
     monkeypatch.setattr(service, "_persist_events", lambda **_k: [])
@@ -4310,7 +4324,9 @@ def test_track_clean_baseline_after_early_ok_settles_all_new(
     notified: list = []
     monkeypatch.setattr(service, "_maybe_notify_telegram", lambda **kw: notified.append(kw))
 
-    db.scalar.side_effect = lambda *a, **k: SimpleNamespace(content_hash="abc")
+    snapshots = iter(_disk_snapshot(row.full_path, "abc") for row in rows)
+    db.scalar.side_effect = lambda *_a, **_kw: next(snapshots, None)
+    monkeypatch.setattr("app.services.automatic_encoder.record_readiness", MagicMock())
 
     # Sync mocked: статусы как после clean baseline sync (все new)
     for r in rows:
@@ -4359,7 +4375,8 @@ def test_track_notifies_unnotified_added_as_incremental(tmp_path, monkeypatch) -
 
     db = MagicMock()
     db.scalars.return_value.all.return_value = [file_row]
-    db.scalar.return_value = SimpleNamespace(content_hash="h")
+    db.scalar.return_value = _disk_snapshot(full, "h")
+    monkeypatch.setattr("app.services.automatic_encoder.record_readiness", MagicMock())
 
     service = FileTrackerService(db)
     monkeypatch.setattr(

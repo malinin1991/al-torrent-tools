@@ -233,6 +233,37 @@ def test_classify_master_torrent_states() -> None:
     assert service.classify_master_torrent(pipeline) == "complete"
 
 
+@pytest.mark.parametrize("state", [
+    "downloading", "stalledDL", "forcedDL", "stoppedDL", "pausedDL", "queuedDL",
+    "checkingDL", "checkingUP", "checkingResumeData", "moving", "missingFiles", "error",
+])
+def test_full_progress_during_download_or_check_is_not_completion(state):
+    service = TorrentPipelineService(MagicMock(), actor="poll")
+    pipeline = _pipeline(status="master_added")
+    qb = MagicMock()
+    service._get_master_api = service._get_slave_api = lambda: qb
+    qb.torrents_info.return_value = [SimpleNamespace(progress=1.0, state=state)]
+    assert service.classify_master_torrent(pipeline) == "in_progress"
+    assert service.classify_slave_torrent(pipeline) == "in_progress"
+
+
+@pytest.mark.parametrize("state", [
+    "uploading", "stalledUP", "forcedUP", "queuedUP", "stoppedUP", "pausedUP",
+])
+def test_master_completion_records_qb_observation_for_this_pipeline(state):
+    db = MagicMock()
+    service = TorrentPipelineService(db, actor="poll")
+    pipeline = _pipeline(status="master_added")
+    qb = MagicMock()
+    service._get_master_api = lambda: qb
+    qb.torrents_info.return_value = [SimpleNamespace(progress=1.0, state=state)]
+    assert service.classify_master_torrent(pipeline) == "complete"
+    db.scalar.return_value = _pipeline(status="master_complete")
+    service._claim_master_complete(pipeline.id)
+    event = db.add.call_args.args[0]
+    assert event.details_json == {"actor": "poll", "qb_state": state, "qb_progress": 1.0}
+
+
 def test_reconcile_with_master_actions() -> None:
     db = MagicMock()
     service = TorrentPipelineService(db)

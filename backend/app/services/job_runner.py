@@ -93,6 +93,23 @@ def get_active_job_ids() -> list[int]:
         return list(_active_job_ids)
 
 
+def latest_hash_jobs(
+    db: Session, *, hashes: set[str] | None = None, statuses: tuple[str, ...],
+) -> list[Job]:
+    """Статус фильтруем после выбора последнего запуска каждой версии.
+
+    Успешная перепроверка закрывает partial, а отмена запрещает его автоповтор.
+    """
+    key = func.lower(func.trim(Job.params_json["info_hash"].as_string()))
+    latest = select(func.max(Job.id)).where(Job.type == "hash_torrent")
+    if hashes is not None:
+        latest = latest.where(key.in_(hashes))
+    return list(db.scalars(
+        select(Job).where(Job.status.in_(statuses), Job.id.in_(latest.group_by(key)))
+        .order_by(Job.id)
+    ).all())
+
+
 def _cancel_active_jobs(
     db: Session, *, reason: str, now: datetime, job_ids: list[int] | None = None
 ) -> list[int]:
