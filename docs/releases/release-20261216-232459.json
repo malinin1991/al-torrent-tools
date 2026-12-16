@@ -1,0 +1,128 @@
+{
+  "status": "published",
+  "published": true,
+  "latest_changed": true,
+  "release": "release-20261216-232459",
+  "repository": "registry.mageek.su/al-torrent-tools",
+  "release_tag": "registry.mageek.su/al-torrent-tools:release-20261216-232459",
+  "latest_tag": "registry.mageek.su/al-torrent-tools:latest",
+  "digest": "sha256:e53ddc3bcc383dc55cb842031e77fa5537caebbf076c45a26e6fa63da9bbba07",
+  "previous_latest_digest": "sha256:20842739a8b9a861e5b7e0cc58d010c265f5770bf13c4e4808b82657858e04cb",
+  "verified_utc": "2026-12-16T16:28:21Z",
+  "platforms": [
+    "linux/arm64",
+    "linux/amd64"
+  ],
+  "git_commit": "2bc1e16d98627f9d9ba81c7e8c2dcf3a8a0e95fb",
+  "image_git_sha": "2bc1e16",
+  "working_tree_included": false,
+  "build_time_utc": "2026-12-16T16:24:59Z",
+  "release_tag_timezone": "Asia/Novosibirsk",
+  "runtime_target": "runtime",
+  "base_image": "docker.io/library/python:3.15.1-slim-trixie",
+  "base_image_digest": "sha256:533b0b2f9b5d46fd097091cf826f27902f1d6c3bca714b6dc74551356aa97a51",
+  "source_files": 177,
+  "full_source_files": 295,
+  "qa_results": {
+    "tests": 1936,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 1,
+    "passed": 1935,
+    "duration_sec": 51.632,
+    "postgres_major": 16,
+    "platform": "linux/arm64"
+  },
+  "skip_reason": "Optional MiniJinja experiment ran in the local test environment",
+  "local_qa": {
+    "passed": 1954,
+    "skipped": 0,
+    "warnings": 1,
+    "postgres_major": 16,
+    "python": "3.15.3"
+  },
+  "architectures": {
+    "arm64": {
+      "runtime": true,
+      "architecture": "aarch64",
+      "source_files": 177,
+      "build_time": "2026-12-16T16:24:59Z",
+      "git_sha": "2bc1e16",
+      "python": "3.15.1",
+      "mediainfo": "26.10",
+      "native": true,
+      "http": true,
+      "migration": "0029_backoffice_torrent_cache",
+      "http_requests": 22,
+      "image_digest": "sha256:3dc95aa8269085a851de19443373afb55352c7dd4851da99e593a55dcbe7851f"
+    },
+    "amd64": {
+      "runtime": true,
+      "architecture": "x86_64",
+      "source_files": 177,
+      "build_time": "2026-12-16T16:24:59Z",
+      "git_sha": "2bc1e16",
+      "python": "3.15.1",
+      "mediainfo": "26.10",
+      "native": false,
+      "http": true,
+      "migration": "0029_backoffice_torrent_cache",
+      "http_requests": 22,
+      "image_digest": "sha256:58cd4e4252eaa154486247b5221107db9e690649029454965090234dde9ca930"
+    }
+  },
+  "validation": {
+    "latest_matches_release": true,
+    "runtime_ok": true,
+    "qa_ok": true,
+    "full_source_snapshot_unchanged": true,
+    "source_bytes_match_clean_git_snapshot": true,
+    "dotenv_absent": true,
+    "pip_check_passed": true,
+    "amd64_execution": "emulated",
+    "probe_sources": "docs/releases/release-20261026-155046"
+  },
+  "regression": {
+    "case": "AVC 41188",
+    "environment": "Two isolated qBittorrent 5.3.0 clients, synthetic files and a simulated rename delay",
+    "before": {
+      "commit": "8069496",
+      "changed": [
+        7,
+        10
+      ],
+      "new": [
+        11
+      ],
+      "hashed": 6,
+      "gated": 3
+    },
+    "after": {
+      "changed": [
+        7,
+        8,
+        9,
+        10
+      ],
+      "new": [
+        11
+      ],
+      "verified": 11
+    },
+    "details": "docs/QBITTORRENT_FILE_COLLISIONS.md"
+  },
+  "production_services_updated": false,
+  "cleanup": {
+    "runtime": {
+      "all_owned_containers_removed": true,
+      "all_owned_networks_removed": true,
+      "volumes_created": false
+    },
+    "qa": {
+      "all_owned_containers_removed": true,
+      "all_owned_networks_removed": true,
+      "volumes_created": false
+    }
+  },
+  "evidence_directory": "docs/releases/release-20261216-232459"
+}
