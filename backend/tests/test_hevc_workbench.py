@@ -289,6 +289,26 @@ def test_status_matches_workbench_when_hevc_falls_behind(db, tmp_path, monkeypat
     assert reply.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data == "status:42"
 
 
+def test_only_general_status_hides_overdue_at_30_days_of_waiting(db, tmp_path):
+    from app.services.hevc_bot import query_hevc_statuses, query_release_detail
+
+    source(db, tmp_path, codec="HEVC", tid=100, age=800)
+    _, avc = source(db, tmp_path, tid=101, age=30 * 24)
+    avc.torrent_description = "1-3"
+    avc.created_at = NOW  # Старый AVC только что импортирован из API.
+    db.commit()
+
+    [recent] = query_hevc_statuses(db, kind="waiting", now=NOW - timedelta(minutes=1))
+    assert recent.release_id == 42
+    assert query_hevc_statuses(db, kind="waiting", now=NOW) == []
+    assert query_hevc_statuses(db, kind="waiting", now=NOW + timedelta(days=100)) == []
+
+    [overdue] = query_hevc_statuses(db, kind="overdue", now=NOW)
+    assert overdue.max_overdue_hours == 696
+    assert query_release_detail(db, 42, now=NOW).items == overdue.items
+    assert listing(db, view="overdue")["rows"][0]["release_id"] == 42
+
+
 def test_pairing_once_and_probe_only_visible_page_and_bulk_queries(db, tmp_path, monkeypatch):
     for index in range(8):
         source(db, tmp_path, rid=42 + index)

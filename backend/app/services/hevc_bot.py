@@ -34,7 +34,7 @@ from app.utils.datetime_fmt import utcnow
 
 TELEGRAM_TEXT_LIMIT = 4096
 HEVC_ROLE_LABEL = "Кодирование HEVC"
-HEVC_MISSING_STATUS_LIST_MAX_AGE_HOURS = 30 * 24
+HEVC_STATUS_LIST_MAX_AGE_HOURS = 30 * 24
 
 ListKind = Literal["overdue", "waiting", "error"]
 
@@ -499,19 +499,14 @@ def query_hevc_statuses(
             pending_item = actual_by_archive.get(item.archive_id) or replace(item, overdue=False)
             if pending_item.type_mismatch:
                 continue
+            # В общем /status считаем всё ожидание AVC, включая первые 24 ч SLA.
+            if (
+                release_id is None
+                and pending_item.age_hours is not None
+                and pending_item.age_hours >= HEVC_STATUS_LIST_MAX_AGE_HOURS
+            ):
+                continue
             selected.append(pending_item)
-        if release_id is None:
-            # Старый pure missing скрываем только из общего /status. Возраст уже
-            # рассчитан pairing от api_created_at с fallback на created_at.
-            selected = [
-                item
-                for item in selected
-                if not (
-                    item.missing
-                    and item.age_hours is not None
-                    and item.age_hours >= HEVC_MISSING_STATUS_LIST_MAX_AGE_HOURS
-                )
-            ]
 
     if release_id is not None:
         selected = [item for item in selected if item.release_id == int(release_id)]

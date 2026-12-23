@@ -173,7 +173,7 @@ def test_user_approval_enqueues_plain_text_welcome_once() -> None:
             "Доступные команды:",
             "• /overdue — список просроченных релизов",
             "• /overdue <nickname> — просрочки конкретного исполнителя",
-            "• /status — релизы в ожидании HEVC, включая просроченные",
+            "• /status — релизы, ожидающие HEVC менее 30 дней, включая просроченные",
             "• /status <release_id> — подробный статус релиза",
             "• /error — расхождения типов AVC/HEVC",
         ]

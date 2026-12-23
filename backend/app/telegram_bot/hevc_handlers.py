@@ -266,7 +266,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "🎞 HEVC Status Bot\n\n"
         "/overdue — просроченные AVC\n"
         "/overdue <nickname> — просрочка точного исполнителя\n"
-        "/status — релизы в ожидании HEVC, включая просроченные\n"
+        "/status — релизы, ожидающие HEVC менее 30 дней, включая просроченные\n"
         "/status <release_id> — детали релиза\n"
         "/error — расхождения типов AVC/HEVC\n"
         "/help — помощь"

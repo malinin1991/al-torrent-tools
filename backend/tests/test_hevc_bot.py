@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 from app.db.models import TelegramOutbox
 from app.services.hevc_bot import (
-    HEVC_MISSING_STATUS_LIST_MAX_AGE_HOURS,
+    HEVC_STATUS_LIST_MAX_AGE_HOURS,
     HevcReleaseStatus,
     _aggregate_file_state,
     _changes_by_release,
@@ -1061,7 +1061,7 @@ def test_status_list_keeps_missing_at_29d_23h_59m(monkeypatch) -> None:
 def test_status_list_hides_missing_at_exactly_30d(monkeypatch) -> None:
     item = _pending_status_item(
         archive_id=1,
-        age_hours=HEVC_MISSING_STATUS_LIST_MAX_AGE_HOURS,
+        age_hours=HEVC_STATUS_LIST_MAX_AGE_HOURS,
     )
     _mock_status_rows(monkeypatch, [item])
 
@@ -1071,30 +1071,30 @@ def test_status_list_hides_missing_at_exactly_30d(monkeypatch) -> None:
 def test_status_list_hides_missing_older_than_30d(monkeypatch) -> None:
     item = _pending_status_item(
         archive_id=1,
-        age_hours=HEVC_MISSING_STATUS_LIST_MAX_AGE_HOURS + 1,
+        age_hours=HEVC_STATUS_LIST_MAX_AGE_HOURS + 1,
     )
     _mock_status_rows(monkeypatch, [item])
 
     assert query_hevc_statuses(MagicMock(), kind="waiting") == []
 
 
-def test_status_prioritizes_overdue_in_mixed_release_even_after_30d(monkeypatch) -> None:
+def test_status_prioritizes_recent_overdue_in_mixed_release(monkeypatch) -> None:
     overdue = _hevc_item(current_archive_id=1, current_torrent_id=10, hevc_archive_id=3)
-    overdue = replace(overdue, age_hours=31 * 24)
+    old_overdue = replace(overdue, archive_id=4, torrent_id=40, age_hours=31 * 24)
     missing = _pending_status_item(archive_id=2, age_hours=72)
-    _mock_status_rows(monkeypatch, [missing, overdue])
+    _mock_status_rows(monkeypatch, [missing, old_overdue, overdue])
 
     [row] = query_hevc_statuses(MagicMock(), kind="waiting")
 
     assert row.items == [missing, overdue]
-    assert "просрочка 720 ч" in format_release_list_item(row, kind="waiting")
+    assert "просрочка 24 ч" in format_release_list_item(row, kind="waiting")
     assert "HEVC отсутствует" in format_release_detail(row)
 
 
 def test_release_detail_keeps_missing_older_than_30d(monkeypatch) -> None:
     item = _pending_status_item(
         archive_id=1,
-        age_hours=HEVC_MISSING_STATUS_LIST_MAX_AGE_HOURS + 1,
+        age_hours=HEVC_STATUS_LIST_MAX_AGE_HOURS + 1,
     )
     _mock_status_rows(monkeypatch, [item])
 
@@ -1195,22 +1195,22 @@ def test_status_list_filters_old_missing_items_per_item_in_mixed_release(
 ) -> None:
     old_missing = _pending_status_item(
         archive_id=1,
-        age_hours=HEVC_MISSING_STATUS_LIST_MAX_AGE_HOURS,
+        age_hours=HEVC_STATUS_LIST_MAX_AGE_HOURS,
     )
     fresh_missing = _pending_status_item(
         archive_id=2,
-        age_hours=HEVC_MISSING_STATUS_LIST_MAX_AGE_HOURS - 1,
+        age_hours=HEVC_STATUS_LIST_MAX_AGE_HOURS - 1,
     )
     mismatch = _pending_status_item(
         archive_id=3,
-        age_hours=HEVC_MISSING_STATUS_LIST_MAX_AGE_HOURS + 100,
+        age_hours=HEVC_STATUS_LIST_MAX_AGE_HOURS + 100,
         missing=False,
         type_mismatch=True,
     )
     old_only = _pending_status_item(
         archive_id=4,
         release_id=8,
-        age_hours=HEVC_MISSING_STATUS_LIST_MAX_AGE_HOURS + 1,
+        age_hours=HEVC_STATUS_LIST_MAX_AGE_HOURS + 1,
     )
     _mock_status_rows(
         monkeypatch,
@@ -1227,7 +1227,7 @@ def test_error_list_contains_only_type_mismatch(monkeypatch) -> None:
     waiting = _pending_status_item(archive_id=1, age_hours=5, missing=False)
     mismatch = _pending_status_item(
         archive_id=2,
-        age_hours=HEVC_MISSING_STATUS_LIST_MAX_AGE_HOURS + 100,
+        age_hours=HEVC_STATUS_LIST_MAX_AGE_HOURS + 100,
         missing=False,
         type_mismatch=True,
     )
@@ -1846,7 +1846,7 @@ def test_start_and_help_list_error_on_separate_line(monkeypatch) -> None:
         asyncio.run(hevc_handlers.start(update, SimpleNamespace(args=[])))
         lines = reply.await_args.args[0].splitlines()
         assert "/error — расхождения типов AVC/HEVC" in lines
-        assert "/status — релизы в ожидании HEVC, включая просроченные" in lines
+        assert "/status — релизы, ожидающие HEVC менее 30 дней, включая просроченные" in lines
         assert "/status <release_id> — детали релиза" in lines
 
 
