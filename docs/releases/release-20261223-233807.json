@@ -1,0 +1,117 @@
+{
+  "status": "published",
+  "published": true,
+  "latest_changed": true,
+  "release": "release-20261223-233807",
+  "repository": "registry.mageek.su/al-torrent-tools",
+  "release_tag": "registry.mageek.su/al-torrent-tools:release-20261223-233807",
+  "latest_tag": "registry.mageek.su/al-torrent-tools:latest",
+  "digest": "sha256:e81eb36af0a0468cdb22e1ef5ed0dce06e1a6dd5492cbf150698b72a9510ad43",
+  "previous_latest_digest": "sha256:dbd2a578898c5916b09692faaf0350b96904bc01ac97da205be7c9da8012659f",
+  "verified_utc": "2026-12-23T16:40:33Z",
+  "platforms": [
+    "linux/arm64",
+    "linux/amd64"
+  ],
+  "git_commit": "1ed5444ad194f180437e80394e405ae25ae7cfd3",
+  "image_git_sha": "1ed5444",
+  "working_tree_included": false,
+  "build_time_utc": "2026-12-23T16:38:07Z",
+  "release_tag_timezone": "Asia/Novosibirsk",
+  "runtime_target": "runtime",
+  "base_image": "docker.io/library/python:3.15.1-slim-trixie",
+  "base_image_digest": "sha256:533b0b2f9b5d46fd097091cf826f27902f1d6c3bca714b6dc74551356aa97a51",
+  "source_files": 177,
+  "full_source_files": 295,
+  "qa_results": {
+    "tests": 1939,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 1,
+    "passed": 1938,
+    "duration_sec": 81.86,
+    "postgres_major": 16,
+    "platform": "linux/arm64"
+  },
+  "skip_reason": "Optional MiniJinja experiment ran in the local test environment",
+  "local_qa": {
+    "passed": 1957,
+    "skipped": 0,
+    "warnings": 1,
+    "postgres_major": 16,
+    "python": "3.15.3"
+  },
+  "architectures": {
+    "arm64": {
+      "runtime": true,
+      "architecture": "aarch64",
+      "source_files": 177,
+      "build_time": "2026-12-23T16:38:07Z",
+      "git_sha": "1ed5444",
+      "python": "3.15.1",
+      "mediainfo": "26.10",
+      "native": true,
+      "http": true,
+      "migration": "0029_backoffice_torrent_cache",
+      "http_requests": 26,
+      "image_digest": "sha256:2d4180457d69a22469c449c75898a09a6b1108b0f270052db56281d7ad9e37c8"
+    },
+    "amd64": {
+      "runtime": true,
+      "architecture": "x86_64",
+      "source_files": 177,
+      "build_time": "2026-12-23T16:38:07Z",
+      "git_sha": "1ed5444",
+      "python": "3.15.1",
+      "mediainfo": "26.10",
+      "native": false,
+      "http": true,
+      "migration": "0029_backoffice_torrent_cache",
+      "http_requests": 26,
+      "image_digest": "sha256:de92666989250acd92a93bd0294381a1c0465b53ebb2f72b62fd6029fec3b854"
+    }
+  },
+  "validation": {
+    "latest_matches_release": true,
+    "runtime_ok": true,
+    "qa_ok": true,
+    "full_source_snapshot_unchanged": true,
+    "source_bytes_match_clean_git_snapshot": true,
+    "dotenv_absent": true,
+    "pip_check_passed": true,
+    "amd64_execution": "emulated",
+    "probe_sources": "docs/releases/release-20261026-155046",
+    "http_probe_extension": "Validate release links, both HEVC views, and the 30-day cutoff against synthetic waiting, missing and overdue cases."
+  },
+  "regression": {
+    "case": "HEVC /status age cutoff",
+    "environment": "Isolated PostgreSQL 16, one active AVC per synthetic release",
+    "samples": {
+      "total": 13,
+      "shown": 6,
+      "all_overdue": 11
+    },
+    "cutoff_hours_including_sla": 720,
+    "visible_overdue_hours": [
+      72,
+      120,
+      153,
+      270
+    ],
+    "test": "backend/tests/test_hevc_workbench.py::test_only_general_status_hides_overdue_at_30_days_of_waiting"
+  },
+  "production_services_updated": false,
+  "cleanup": {
+    "runtime": {
+      "all_owned_containers_removed": true,
+      "all_owned_networks_removed": true,
+      "volumes_created": false
+    },
+    "qa": {
+      "all_owned_containers_removed": true,
+      "all_owned_networks_removed": true,
+      "volumes_created": false
+    }
+  },
+  "evidence_directory": "docs/releases/release-20261223-233807"
+}

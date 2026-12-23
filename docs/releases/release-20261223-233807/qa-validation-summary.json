@@ -1,0 +1,16 @@
+{
+  "ok": true,
+  "run_id": "f7d9ae622767",
+  "qa_image": "altt-release-qa:release-20261223-233807",
+  "qa_suite": "passed",
+  "qa_results": {
+    "tests": 1939,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 1,
+    "passed": 1938,
+    "duration_sec": 81.86,
+    "postgres_major": 16,
+    "platform": "linux/arm64"
+  }
+}
