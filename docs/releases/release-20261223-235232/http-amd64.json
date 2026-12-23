@@ -1,0 +1,167 @@
+{
+  "ok": true,
+  "hevc_overdue_status_and_site_links": true,
+  "sla_sort": {
+    "overdue_hours": [
+      72,
+      120,
+      153,
+      270
+    ],
+    "nickname_hours": [
+      72,
+      120,
+      153
+    ],
+    "waiting_first": true,
+    "chunk_order_preserved": true
+  },
+  "status_30d_samples": {
+    "total": 13,
+    "shown": 6,
+    "overdue": 4,
+    "overdue_by_nickname": 3,
+    "old_visible_in_web_and_details": true
+  },
+  "migration": "0029_backoffice_torrent_cache",
+  "postgres_major": 16,
+  "seed_release": 10317,
+  "geo_only_seed_release": 10318,
+  "cache_roundtrip": true,
+  "cache_provider_isolation": true,
+  "cache_naive_utc": true,
+  "cache_preserves_archive_sla_clock": true,
+  "requests": [
+    {
+      "path": "/releases?hevc_filter=overdue",
+      "status": 200,
+      "sha256": "4ccc711b4f50f61ba5331b6a99c70ac9e196f88a356a29e13c2da96f089f2083"
+    },
+    {
+      "path": "/releases/live?hevc_filter=overdue",
+      "status": 200,
+      "sha256": "79f010ea11de0e30b8e2058d560215041fda30ffeba8214d72b3de3fe89d962b"
+    },
+    {
+      "path": "/hevc-workbench?view=overdue",
+      "status": 200,
+      "sha256": "dee2f04c11697cfad4793fbf402ccb9c808399847f15e23981cb3bcaa6cc9287"
+    },
+    {
+      "path": "/hevc-workbench/live?view=overdue",
+      "status": 200,
+      "sha256": "ba3b0a86cd05e4452f9794f34e314431b229a5418540ebc0b6d2beeedbb18c43"
+    },
+    {
+      "path": "/health/live",
+      "status": 200,
+      "sha256": "a29ee2b15c494311c52521766e44af56a3ad2248e7a8ab465e5206463c13d288"
+    },
+    {
+      "path": "/",
+      "status": 200,
+      "sha256": "368faf15e4a18c332193100845b074281694825d215c63d63b28a2cbe081bec6"
+    },
+    {
+      "path": "/releases?search=hotaru-no-yomeiri",
+      "status": 200,
+      "sha256": "aec7aa1ad7cf1db84964273639905c2cce6b3b908b072ee97f6e203fac639790"
+    },
+    {
+      "path": "/releases/live?search=hotaru-no-yomeiri",
+      "status": 200,
+      "sha256": "a68f166441c5e246500861b0de249689fcccff032595d534f62ed6382ea35fd1"
+    },
+    {
+      "path": "/jobs",
+      "status": 200,
+      "sha256": "c286a2692d35c3f47b313bcc355e939530cfae4757e85f92eee2fb35c83e021d"
+    },
+    {
+      "path": "/jobs/live",
+      "status": 200,
+      "sha256": "50ab3bffa455bf300850858a7d3c9f7f5e9943c7f00aae3e47fa479d6080dc74"
+    },
+    {
+      "path": "/jobs/catalog/live",
+      "status": 200,
+      "sha256": "ba1a3a908e1e076920e7ee3c0d27ee5b58a90c93401da8e0adf3d35b3e6ec03d"
+    },
+    {
+      "path": "/pipeline",
+      "status": 200,
+      "sha256": "b25aa35d750f9c4fdc751b752d5e9c7c4a86ba0ad060747bc92784e44f58b6cf"
+    },
+    {
+      "path": "/pipeline/live",
+      "status": 200,
+      "sha256": "a61a37531433b18e19810e2bc6d3b5d09f3c22f238b015e459f1ea59a30447ef"
+    },
+    {
+      "path": "/archive",
+      "status": 200,
+      "sha256": "d1e3f3cba7cafa8e8c21f617954f0fabbc8890b08c4b92c2b8878c25050ee4e8"
+    },
+    {
+      "path": "/archive/live",
+      "status": 200,
+      "sha256": "c200b94c33267fd74578c4108f667b42ec395d7c23c8fb6dc1bd1e45ad496643"
+    },
+    {
+      "path": "/hevc-workbench",
+      "status": 200,
+      "sha256": "55e5a038f2269eed77751e700d3bd6f0724c701900e0073112ff53828509f376"
+    },
+    {
+      "path": "/hevc-workbench/live",
+      "status": 200,
+      "sha256": "3dac84b7d3f134e6cbcc2d2072cb4f18989b4224f9a2ca728ac7040e5a4d4ff5"
+    },
+    {
+      "path": "/automatic-encoder",
+      "status": 200,
+      "sha256": "9fa2d3bc3ef90cfb84bcdda63f0b755dd9e0b90b0eff1ce754599f28c77e9d48"
+    },
+    {
+      "path": "/automatic-encoder/live?release_id=10317",
+      "status": 200,
+      "sha256": "93ebfbcd0b62b90b6e207870f55f4d2d0c5af86246aa2149bc144f787479f89e"
+    },
+    {
+      "path": "/settings",
+      "status": 200,
+      "sha256": "e3c1d7495953b876dae0b6d5a5bec2f5715782c3360d5b757dcbdbd522902f91"
+    },
+    {
+      "path": "/encoder-history",
+      "status": 200,
+      "sha256": "565bcfbccf36a0dfcbe5fdc16802acd3780567d20b583254d2117127ec6c2d44"
+    },
+    {
+      "path": "/encoder-history/live",
+      "status": 200,
+      "sha256": "4f4fd7541bb3bdbb7b9e3f4172c1da56e90163c43a08e0b1dd228a879c3fce59"
+    },
+    {
+      "path": "/static/automatic_encoder.js",
+      "status": 200,
+      "sha256": "fb97eb59e4f4a9bee9084ba3e4ff309fecacd324cb3ea7a3a2a768b384ebca4d"
+    },
+    {
+      "path": "/static/vendor/htmx-1.9.12.min.js",
+      "status": 200,
+      "sha256": "449317ade7881e949510db614991e195c3a099c4c791c24dacec55f9f4a2a452"
+    },
+    {
+      "path": "/releases?search=geo-only-validation",
+      "status": 200,
+      "sha256": "6d875f55a0a07f5ed1bdb4bbfeea47374fd99a53b2d8e61bdd2b9cbaaf732a08"
+    },
+    {
+      "path": "/releases/live?search=geo-only-validation",
+      "status": 200,
+      "sha256": "f450e6c2d9278836c81092effe5b90aa0337a3c366d289667590f945e18ab932"
+    }
+  ],
+  "external_network_blocked": true
+}

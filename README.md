@@ -97,9 +97,9 @@ Compose запускает PostgreSQL, API, worker и два Telegram-бота. 
 
 ## Сборка образа и деплой на Unraid
 
-**Публикация 23.12.2026.** Теги `registry.mageek.su/al-torrent-tools:latest` и `release-20261223-234441` указывают на одну сборку из коммита `74b0a1f` для Linux ARM64 и AMD64. HEVC-бот применяет единый срок в 30 суток к `/status`, `/overdue` и `/overdue <nickname>`. В веб-интерфейсе и `/status <release_id>` остаются видны старые просрочки.
+**Публикация 23.12.2026.** Теги `registry.mageek.su/al-torrent-tools:latest` и `release-20261223-235232` указывают на одну сборку из коммита `1a79555` для Linux ARM64 и AMD64. В `/status` HEVC-бот сначала показывает релизы без просрочки. В `/status`, `/overdue` и `/overdue <nickname>` самые давние просрочки находятся в конце списка.
 
-На каждой архитектуре проверены 177 файлов приложения, миграции до 0029, 26 HTTP-запросов и 13 примеров для `/status` и `/overdue`. В Docker с PostgreSQL 16 прошли 1939 тестов, локально с экспериментальным модулем MiniJinja — 1958. [Отчёт релиза](docs/releases/release-20261223-234441.json) содержит digest и результаты проверок. Публикация в registry не перезапускает сервисы Unraid.
+На каждой архитектуре проверены 177 файлов приложения, миграции до 0029, 26 HTTP-запросов и 13 примеров для `/status` и `/overdue`. В Docker с PostgreSQL 16 прошёл 1 941 тест. Локально с экспериментальным модулем MiniJinja прошли 1 960 тестов. [Отчёт релиза](docs/releases/release-20261223-235232.json) содержит digest и результаты проверок. Публикация в registry не перезапускает сервисы Unraid.
 
 Один образ используется для `api`, `worker`, `telegram-bot` и `telegram-hevc-bot`. Контекст сборки — `./backend`. Публикуемый target по умолчанию — `runtime`: рабочие исходники, миграции и runtime-зависимости. Локальный `docker-compose.yml` выбирает target `development` с тестами, `pytest`, `watchfiles` и исследовательскими скриптами.
 
