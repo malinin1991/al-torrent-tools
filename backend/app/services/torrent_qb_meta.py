@@ -30,7 +30,7 @@ def build_release_torrents_url(release_alias: str | None, *, site_url: str | Non
     if not alias:
         return None
     root = (site_url or resolve_anilibria_site_url()).rstrip("/")
-    return f"{root}/anime/releases/release/{alias}/torrents"
+    return f"{root}/anime/releases/release/{alias}"
 
 
 def build_release_admin_url(release_id: int, template: str | None) -> str | None:

@@ -14,7 +14,6 @@ from sqlalchemy.orm import Session
 
 from app.db.models import DiskFileHash, Release, ReleaseMember, TorrentArchive, TorrentFile
 from app.services.file_tracker import UI_STATUS_CHECKING, file_status_for_ui
-from app.services.torrent_qb_meta import resolve_anilibria_site_url
 from app.services.hevc_pairing import (
     HEVC_SLA_HOURS,
     UnpairedAvc,
@@ -30,16 +29,11 @@ from app.services.job_runner import (
     STATUS_CANCELLED, STATUS_FAILED, STATUS_PARTIAL, STATUS_PENDING, STATUS_RUNNING,
     STATUS_STOPPING, latest_hash_jobs,
 )
+from app.services.torrent_qb_meta import build_release_torrents_url
 from app.utils.datetime_fmt import utcnow
 
 TELEGRAM_TEXT_LIMIT = 4096
 HEVC_ROLE_LABEL = "Кодирование HEVC"
-
-
-def _release_torrents_base_url() -> str:
-    return f"{resolve_anilibria_site_url().rstrip('/')}/anime/releases/release"
-
-
 HEVC_MISSING_STATUS_LIST_MAX_AGE_HOURS = 30 * 24
 
 ListKind = Literal["overdue", "waiting", "error"]
@@ -481,7 +475,7 @@ def query_hevc_statuses(
     release_id: int | None = None,
     now: datetime | None = None,
 ) -> list[HevcReleaseStatus]:
-    """Состояния поверх pairing: overdue, ожидание либо расхождение типов."""
+    """Общий список ожидания HEVC включает просрочки. Расхождения типов идут в /error."""
     current = now or utcnow()
     archives, releases = _load_release_rows(db)
     file_keys = load_file_keys_by_archive_id(db, archives)
@@ -501,14 +495,11 @@ def query_hevc_statuses(
         selected = [item for item in all_pending if item.type_mismatch]
     else:
         for item in all_pending:
-            current_item = actual_by_archive.get(item.archive_id)
-            if current_item is not None and current_item.status == "overdue":
-                continue
-            pending_item = current_item or replace(item, overdue=False)
+            # Только основной расчёт SLA может подтвердить просрочку.
+            pending_item = actual_by_archive.get(item.archive_id) or replace(item, overdue=False)
             if pending_item.type_mismatch:
                 continue
             selected.append(pending_item)
-        # Pure missing уже присутствует и в actual, но all_pending сохраняет его.
         if release_id is None:
             # Старый pure missing скрываем только из общего /status. Возраст уже
             # рассчитан pairing от api_created_at с fallback на created_at.
@@ -639,16 +630,16 @@ def _html_or_dash(value: str | None) -> str:
 
 def _release_link(row: HevcReleaseStatus) -> str:
     title = html.escape((row.title or "").strip() or row.alias)
-    alias = html.escape(row.alias, quote=True)
     if row.offsite:
         return title + " · Нет на сайте"
-    return f'<a href="{_release_torrents_base_url()}/{alias}/torrents">{title}</a>'
+    url = build_release_torrents_url(row.alias)
+    return f'<a href="{html.escape(url, quote=True)}">{title}</a>' if url else title
 
 
 def format_release_list_item(row: HevcReleaseStatus, *, kind: ListKind) -> str:
     executors_plain = ", ".join(row.executors) or "неизвестно"
     executors = html.escape(truncate_telegram_text(executors_plain, 1024))
-    if kind == "overdue":
+    if kind == "overdue" or (kind == "waiting" and any(item.overdue for item in row.items)):
         state = f"просрочка {rounded_hours(row.max_overdue_hours)} ч"
     elif kind == "error":
         state = "расхождение типов AVC/HEVC"

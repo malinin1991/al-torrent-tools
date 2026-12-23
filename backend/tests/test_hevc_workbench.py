@@ -247,6 +247,48 @@ def test_missing_never_becomes_overdue_and_type_mismatch_is_separate(db, tmp_pat
     assert len(overdue) == 1 and overdue[0]["release_id"] == 44
 
 
+def test_status_matches_workbench_when_hevc_falls_behind(db, tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.services import hevc_bot
+    from app.telegram_bot import hevc_handlers
+
+    title = "Небеса у берегов Красной реки"
+    source(db, tmp_path, codec="HEVC", tid=100, age=50)
+    _, avc = source(db, tmp_path, tid=101, age=30)
+    avc.torrent_description = "1-3"
+    db.get(Release, 42).title = title
+    db.commit()
+    monkeypatch.setattr(hevc_bot, "utcnow", lambda: NOW)
+    monkeypatch.setattr(hevc_handlers, "SessionLocal", lambda: db)
+
+    at_sla = NOW - timedelta(hours=6)
+    [waiting] = hevc_bot.query_hevc_statuses(db, kind="waiting", now=at_sla)
+    assert "ожидание, до SLA 0 ч" in hevc_bot.format_release_list_item(waiting, kind="waiting")
+    assert hevc_bot.query_hevc_statuses(db, kind="overdue", now=at_sla) == []
+
+    [web] = listing(db, view="overdue")["rows"]
+    assert web["title"] == title and web["overdue_hours"] == 6
+    [overdue] = hevc_bot.query_hevc_statuses(db, kind="overdue")
+    assert overdue.release_id == web["release_id"]
+    reply = AsyncMock()
+    update = SimpleNamespace(
+        effective_chat=SimpleNamespace(type="group"),
+        message=SimpleNamespace(reply_text=reply),
+    )
+    asyncio.run(hevc_handlers.status(update, SimpleNamespace(args=[])))
+
+    reply.assert_awaited_once()
+    text = reply.await_args.args[0]
+    assert text.count(title) == 1
+    assert "просрочка 6 ч" in text
+    assert web["release_url"] == "https://aniliberty.top/anime/releases/release/show-42"
+    assert f'href="{web["release_url"]}"' in text
+    assert reply.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data == "status:42"
+
+
 def test_pairing_once_and_probe_only_visible_page_and_bulk_queries(db, tmp_path, monkeypatch):
     for index in range(8):
         source(db, tmp_path, rid=42 + index)

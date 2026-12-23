@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -935,7 +936,7 @@ def test_type_mismatch_has_dedicated_error_list_format() -> None:
     )
     text = format_release_list_item(row, kind="error")
     assert "расхождение типов AVC/HEVC" in text
-    assert "https://aniliberty.top/anime/releases/release/show/torrents" in text
+    assert 'href="https://aniliberty.top/anime/releases/release/show"' in text
     assert "неизвестно" in text
     assert "За HEVC отвечает:" not in text
     assert "Исполнители:" not in text
@@ -1075,6 +1076,19 @@ def test_status_list_hides_missing_older_than_30d(monkeypatch) -> None:
     _mock_status_rows(monkeypatch, [item])
 
     assert query_hevc_statuses(MagicMock(), kind="waiting") == []
+
+
+def test_status_prioritizes_overdue_in_mixed_release_even_after_30d(monkeypatch) -> None:
+    overdue = _hevc_item(current_archive_id=1, current_torrent_id=10, hevc_archive_id=3)
+    overdue = replace(overdue, age_hours=31 * 24)
+    missing = _pending_status_item(archive_id=2, age_hours=72)
+    _mock_status_rows(monkeypatch, [missing, overdue])
+
+    [row] = query_hevc_statuses(MagicMock(), kind="waiting")
+
+    assert row.items == [missing, overdue]
+    assert "просрочка 720 ч" in format_release_list_item(row, kind="waiting")
+    assert "HEVC отсутствует" in format_release_detail(row)
 
 
 def test_release_detail_keeps_missing_older_than_30d(monkeypatch) -> None:
@@ -1832,6 +1846,7 @@ def test_start_and_help_list_error_on_separate_line(monkeypatch) -> None:
         asyncio.run(hevc_handlers.start(update, SimpleNamespace(args=[])))
         lines = reply.await_args.args[0].splitlines()
         assert "/error — расхождения типов AVC/HEVC" in lines
+        assert "/status — релизы в ожидании HEVC, включая просроченные" in lines
         assert "/status <release_id> — детали релиза" in lines
 
 

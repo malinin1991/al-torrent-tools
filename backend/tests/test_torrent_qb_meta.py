@@ -34,7 +34,7 @@ def test_build_qb_torrent_name_from_payloads() -> None:
 
 def test_build_release_torrents_url() -> None:
     url = build_release_torrents_url("lets-go-kaiki-gumi", site_url="https://aniliberty.top")
-    assert url == "https://aniliberty.top/anime/releases/release/lets-go-kaiki-gumi/torrents"
+    assert url == "https://aniliberty.top/anime/releases/release/lets-go-kaiki-gumi"
 
 
 def test_build_release_admin_url() -> None:
@@ -59,7 +59,7 @@ def test_first_release_torrents_url_skips_empty() -> None:
         "lets-go-kaiki-gumi",
         site_url="https://aniliberty.top",
     )
-    assert url == "https://aniliberty.top/anime/releases/release/lets-go-kaiki-gumi/torrents"
+    assert url == "https://aniliberty.top/anime/releases/release/lets-go-kaiki-gumi"
 
 
 def test_resolve_anilibria_site_url_fallback_and_host_map(monkeypatch) -> None:
