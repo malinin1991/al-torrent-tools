@@ -11,6 +11,7 @@ from telegram.ext import ContextTypes
 
 from app.db.session import SessionLocal
 from app.services.hevc_bot import (
+    HEVC_LIST_AGE_NOTE,
     format_release_detail,
     query_hevc_statuses,
     query_release_detail,
@@ -269,7 +270,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/status — релизы, ожидающие HEVC менее 30 дней, включая просроченные\n"
         "/status <release_id> — детали релиза\n"
         "/error — расхождения типов AVC/HEVC\n"
-        "/help — помощь"
+        "/help — помощь\n\n"
+        f"{HEVC_LIST_AGE_NOTE} Это правило действует для списков /status и /overdue, "
+        "в том числе при поиске по нику."
     )
 
 

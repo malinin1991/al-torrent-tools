@@ -910,6 +910,24 @@ def test_long_lists_split_with_matching_detail_rows() -> None:
     assert len(chunks) > 1
     assert [row.release_id for _, part in chunks for row in part] == list(range(1, 10))
     assert all(len(text) <= 500 for text, _ in chunks)
+    assert all("30 дней" in text and "неактуальн" in text for text, _ in chunks)
+
+
+def test_empty_status_and_overdue_lists_explain_age_limit(monkeypatch) -> None:
+    from app.telegram_bot import hevc_handlers
+
+    monkeypatch.setattr(hevc_handlers, "SessionLocal", MagicMock())
+    query = MagicMock(return_value=[])
+    monkeypatch.setattr(hevc_handlers, "query_hevc_statuses", query)
+    for command in ("/status", "/overdue", "/overdue The Foxon"):
+        update, reply = _message_update(command, "group")
+        handler = hevc_handlers.status if command == "/status" else hevc_handlers.overdue
+        asyncio.run(handler(update, SimpleNamespace(args=command.split()[1:])))
+        text = reply.await_args.args[0]
+        assert "Список пуст." in text
+        assert "30 дней" in text and "неактуальн" in text
+        assert reply.await_args.kwargs["reply_markup"] is None
+    assert query.call_args.kwargs["nickname"] == "The Foxon"
 
 
 def test_type_mismatch_has_dedicated_error_list_format() -> None:
@@ -980,6 +998,7 @@ def test_detail_header_splits_titles_and_hevc_owner() -> None:
 def test_error_list_empty_case() -> None:
     [(text, rows)] = split_release_list([], kind="error")
     assert "<b>Ошибки:</b>" in text
+    assert "неактуальн" not in text
     assert "Расхождений типов AVC/HEVC нет." in text
     assert rows == []
 
@@ -1089,6 +1108,12 @@ def test_status_prioritizes_recent_overdue_in_mixed_release(monkeypatch) -> None
     assert row.items == [missing, overdue]
     assert "просрочка 24 ч" in format_release_list_item(row, kind="waiting")
     assert "HEVC отсутствует" in format_release_detail(row)
+
+    [overdue_row] = query_hevc_statuses(MagicMock(), kind="overdue")
+    assert overdue_row.items == [overdue]
+    [(text, rows)] = split_release_list([overdue_row], kind="overdue")
+    assert rows == [overdue_row]
+    assert "просрочка 24 ч" in text and "неактуальн" in text
 
 
 def test_release_detail_keeps_missing_older_than_30d(monkeypatch) -> None:
@@ -1846,6 +1871,7 @@ def test_start_and_help_list_error_on_separate_line(monkeypatch) -> None:
         asyncio.run(hevc_handlers.start(update, SimpleNamespace(args=[])))
         lines = reply.await_args.args[0].splitlines()
         assert "/error — расхождения типов AVC/HEVC" in lines
+        assert any("30 дней" in line and "неактуальн" in line for line in lines)
         assert "/status — релизы, ожидающие HEVC менее 30 дней, включая просроченные" in lines
         assert "/status <release_id> — детали релиза" in lines
 

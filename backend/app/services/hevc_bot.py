@@ -35,6 +35,10 @@ from app.utils.datetime_fmt import utcnow
 TELEGRAM_TEXT_LIMIT = 4096
 HEVC_ROLE_LABEL = "Кодирование HEVC"
 HEVC_STATUS_LIST_MAX_AGE_HOURS = 30 * 24
+HEVC_LIST_AGE_NOTE = (
+    f"Через {HEVC_STATUS_LIST_MAX_AGE_HOURS // 24} дней ожидания HEVC "
+    "просрочки считаются неактуальными и не отображаются."
+)
 
 ListKind = Literal["overdue", "waiting", "error"]
 
@@ -499,17 +503,16 @@ def query_hevc_statuses(
             pending_item = actual_by_archive.get(item.archive_id) or replace(item, overdue=False)
             if pending_item.type_mismatch:
                 continue
-            # В общем /status считаем всё ожидание AVC, включая первые 24 ч SLA.
-            if (
-                release_id is None
-                and pending_item.age_hours is not None
-                and pending_item.age_hours >= HEVC_STATUS_LIST_MAX_AGE_HOURS
-            ):
-                continue
             selected.append(pending_item)
 
     if release_id is not None:
         selected = [item for item in selected if item.release_id == int(release_id)]
+    elif kind in ("waiting", "overdue"):
+        # Учитываем первые 24 ч SLA. Отсекаем старые AVC до группировки и поиска по нику.
+        selected = [
+            item for item in selected
+            if item.age_hours is None or item.age_hours < HEVC_STATUS_LIST_MAX_AGE_HOURS
+        ]
 
     release_ids = sorted({item.release_id for item in selected})
     executors = _executors_by_release(db, release_ids)
@@ -662,6 +665,8 @@ def split_release_list(
         "waiting": "🕓 <b>Ожидают HEVC</b>",
         "error": "<b>Ошибки:</b>",
     }[kind]
+    if kind in ("waiting", "overdue"):
+        heading += f"\n<i>{HEVC_LIST_AGE_NOTE}</i>"
     if not rows:
         empty_text = (
             "Расхождений типов AVC/HEVC нет."

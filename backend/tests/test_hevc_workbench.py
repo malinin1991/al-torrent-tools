@@ -289,23 +289,29 @@ def test_status_matches_workbench_when_hevc_falls_behind(db, tmp_path, monkeypat
     assert reply.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data == "status:42"
 
 
-def test_only_general_status_hides_overdue_at_30_days_of_waiting(db, tmp_path):
-    from app.services.hevc_bot import query_hevc_statuses, query_release_detail
+def test_bot_lists_hide_overdue_at_30_days_but_detail_and_web_keep_it(db, tmp_path):
+    from app.db.models import ReleaseMember
+    from app.services.hevc_bot import format_release_detail, query_hevc_statuses, query_release_detail
 
     source(db, tmp_path, codec="HEVC", tid=100, age=800)
     _, avc = source(db, tmp_path, tid=101, age=30 * 24)
     avc.torrent_description = "1-3"
     avc.created_at = NOW  # Старый AVC только что импортирован из API.
+    db.add(ReleaseMember(release_id=42, role_label="Кодирование HEVC", nickname="The Foxon"))
     db.commit()
 
-    [recent] = query_hevc_statuses(db, kind="waiting", now=NOW - timedelta(minutes=1))
-    assert recent.release_id == 42
-    assert query_hevc_statuses(db, kind="waiting", now=NOW) == []
-    assert query_hevc_statuses(db, kind="waiting", now=NOW + timedelta(days=100)) == []
+    for kind, nickname in (("waiting", None), ("overdue", None), ("overdue", "the foxon")):
+        [recent] = query_hevc_statuses(
+            db, kind=kind, nickname=nickname, now=NOW - timedelta(minutes=1)
+        )
+        assert recent.release_id == 42
+        assert query_hevc_statuses(db, kind=kind, nickname=nickname, now=NOW) == []
+        assert query_hevc_statuses(db, kind=kind, nickname=nickname, now=NOW + timedelta(days=100)) == []
 
-    [overdue] = query_hevc_statuses(db, kind="overdue", now=NOW)
-    assert overdue.max_overdue_hours == 696
-    assert query_release_detail(db, 42, now=NOW).items == overdue.items
+    detail = query_release_detail(db, 42, now=NOW)
+    assert detail.max_overdue_hours == 696
+    assert "просрочка 696 ч" in format_release_detail(detail)
+    assert "неактуальн" not in format_release_detail(detail)
     assert listing(db, view="overdue")["rows"][0]["release_id"] == 42
 
 
