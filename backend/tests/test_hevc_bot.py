@@ -1064,6 +1064,49 @@ def _mock_status_rows(monkeypatch, items: list[UnpairedAvc]) -> None:
     )
 
 
+def test_status_sorts_by_remaining_sla_then_increasing_overdue(monkeypatch) -> None:
+    overdue = _hevc_item(current_archive_id=1, current_torrent_id=10, hevc_archive_id=20)
+    _mock_status_rows(monkeypatch, [
+        replace(overdue, release_id=1, age_hours=96),
+        _pending_status_item(archive_id=2, release_id=2, age_hours=41),
+        _pending_status_item(archive_id=3, release_id=3, age_hours=24, missing=False),
+        _pending_status_item(archive_id=4, release_id=4, age_hours=1, missing=False),
+        replace(overdue, archive_id=5, release_id=5, age_hours=26),
+        _pending_status_item(archive_id=6, release_id=5, age_hours=200),
+        _pending_status_item(archive_id=7, release_id=6, age_hours=9),
+        replace(overdue, archive_id=8, release_id=4, age_hours=720),
+    ])
+
+    rows = query_hevc_statuses(MagicMock(), kind="waiting")
+
+    assert [row.release_id for row in rows] == [4, 6, 3, 2, 5, 1]
+    assert "до SLA 23 ч" in format_release_list_item(rows[0], kind="waiting")
+    assert "HEVC отсутствует уже 41 ч" in format_release_list_item(rows[3], kind="waiting")
+    assert "просрочка 2 ч" in format_release_list_item(rows[4], kind="waiting")
+    assert "просрочка 72 ч" in format_release_list_item(rows[5], kind="waiting")
+
+
+def test_overdue_sorts_by_max_delay_before_rounding_with_and_without_nickname(monkeypatch) -> None:
+    item = _hevc_item(current_archive_id=1, current_torrent_id=10, hevc_archive_id=20)
+    _mock_status_rows(monkeypatch, [
+        replace(item, release_id=1, age_hours=25),
+        replace(item, archive_id=2, release_id=1, age_hours=80),
+        replace(item, archive_id=3, release_id=2, age_hours=26.9),
+        replace(item, archive_id=4, release_id=3, age_hours=26.1),
+        replace(item, archive_id=5, release_id=4, age_hours=26.1),
+    ])
+    monkeypatch.setattr(
+        "app.services.hevc_bot._executors_by_release",
+        lambda db, ids: {rid: ["Coder"] for rid in (1, 2, 3)},
+    )
+
+    rows = query_hevc_statuses(MagicMock(), kind="overdue")
+    filtered = query_hevc_statuses(MagicMock(), kind="overdue", nickname="coder")
+
+    assert [row.release_id for row in rows] == [3, 4, 2, 1]
+    assert [row.release_id for row in filtered] == [3, 2, 1]
+
+
 def test_status_list_keeps_missing_at_29d_23h_59m(monkeypatch) -> None:
     item = _pending_status_item(
         archive_id=1,

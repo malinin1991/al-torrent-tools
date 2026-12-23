@@ -63,6 +63,10 @@ class HevcReleaseStatus:
     offsite: bool = False
 
     @property
+    def max_age_hours(self) -> float:
+        return max((item.age_hours or 0.0 for item in self.items), default=0.0)
+
+    @property
     def max_overdue_hours(self) -> float:
         values = [
             overdue_hours_past_sla(item.age_hours)
@@ -70,6 +74,14 @@ class HevcReleaseStatus:
             if item.status == "overdue"
         ]
         return max((value for value in values if value is not None), default=0.0)
+
+
+def _sla_sort_key(row: HevcReleaseStatus) -> tuple[bool, float, str, int]:
+    # Сначала ожидание от свежего к давнему, затем просрочки по возрастанию.
+    # Старый missing не увеличивает просрочку другого AVC в том же релизе.
+    overdue = any(item.overdue for item in row.items)
+    hours = row.max_overdue_hours if overdue else row.max_age_hours
+    return overdue, hours, (row.title or row.alias).casefold(), row.release_id
 
 
 def telegram_text_length(value: str) -> int:
@@ -560,10 +572,8 @@ def query_hevc_statuses(
                 offsite=release is not None and getattr(release, "source", None) == "backoffice",
             )
         )
-    if kind == "overdue":
-        result.sort(
-            key=lambda row: (-row.max_overdue_hours, (row.title or row.alias).casefold())
-        )
+    if kind in ("waiting", "overdue"):
+        result.sort(key=_sla_sort_key)
     else:
         result.sort(key=lambda row: (row.title or row.alias).casefold())
     return result
@@ -643,7 +653,7 @@ def format_release_list_item(row: HevcReleaseStatus, *, kind: ListKind) -> str:
         state = "расхождение типов AVC/HEVC"
     else:
         missing = any(item.missing for item in row.items)
-        max_age = max((item.age_hours or 0.0 for item in row.items), default=0.0)
+        max_age = row.max_age_hours
         if missing and max_age > HEVC_SLA_HOURS:
             state = f"HEVC отсутствует уже {rounded_hours(max_age)} ч"
         elif missing:
