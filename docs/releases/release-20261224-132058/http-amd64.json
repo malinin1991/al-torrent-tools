@@ -1,0 +1,182 @@
+{
+  "ok": true,
+  "hevc_overdue_status_and_site_links": true,
+  "overdue_files": {
+    "synthetic": true,
+    "tid": 41275,
+    "overdue_hours": 165,
+    "wait_for_files": true,
+    "partial_held": true,
+    "changed": 1,
+    "new": 2,
+    "timeout_minutes": 15,
+    "edit_after_minutes": 61,
+    "same_message_id": true,
+    "expired_edit_recovered": true,
+    "original_sends": 1,
+    "telegram_network": false
+  },
+  "sla_sort": {
+    "overdue_hours": [
+      72,
+      120,
+      153,
+      270
+    ],
+    "nickname_hours": [
+      72,
+      120,
+      153
+    ],
+    "waiting_first": true,
+    "chunk_order_preserved": true
+  },
+  "status_30d_samples": {
+    "total": 13,
+    "shown": 6,
+    "overdue": 4,
+    "overdue_by_nickname": 3,
+    "old_visible_in_web_and_details": true
+  },
+  "migration": "0029_backoffice_torrent_cache",
+  "postgres_major": 16,
+  "seed_release": 10317,
+  "geo_only_seed_release": 10318,
+  "cache_roundtrip": true,
+  "cache_provider_isolation": true,
+  "cache_naive_utc": true,
+  "cache_preserves_archive_sla_clock": true,
+  "requests": [
+    {
+      "path": "/releases?hevc_filter=overdue",
+      "status": 200,
+      "sha256": "4636456ed57b68b520787d6a13791d40c804bf0dbf3bf24dbe42a388377f7b95"
+    },
+    {
+      "path": "/releases/live?hevc_filter=overdue",
+      "status": 200,
+      "sha256": "419042b69cea791766584cd007ff8ccd38093e43aa66622c35fb62f162f6fbba"
+    },
+    {
+      "path": "/hevc-workbench?view=overdue",
+      "status": 200,
+      "sha256": "e4e71c65798c382abcc7e525e98f94b054b21342eff8a2c9ca19a15c213823a2"
+    },
+    {
+      "path": "/hevc-workbench/live?view=overdue",
+      "status": 200,
+      "sha256": "22bcb48345449bbeeef2a586ace5c091ba691da590c2c3fd81ee53c151dd734b"
+    },
+    {
+      "path": "/health/live",
+      "status": 200,
+      "sha256": "a29ee2b15c494311c52521766e44af56a3ad2248e7a8ab465e5206463c13d288"
+    },
+    {
+      "path": "/",
+      "status": 200,
+      "sha256": "8eeca3386e9cfa50c23c76c29a8b70b28a74a921df33e0256cb99f3319b48778"
+    },
+    {
+      "path": "/releases?search=hotaru-no-yomeiri",
+      "status": 200,
+      "sha256": "c86e9ee38af58e7ed7e7e95fb61dd7075c0867c45ad15f4e35d846df187979df"
+    },
+    {
+      "path": "/releases/live?search=hotaru-no-yomeiri",
+      "status": 200,
+      "sha256": "19bf9947feb0f64c520845f4334e6ea90ffe0c84d42441e68dab15b750f76a16"
+    },
+    {
+      "path": "/jobs",
+      "status": 200,
+      "sha256": "1d385201f6c180fa7f7b2f926ac2b73f866c0aa56013523dd59e910c866d1592"
+    },
+    {
+      "path": "/jobs/live",
+      "status": 200,
+      "sha256": "c427dbebed3e7ed17491b475d61b46c97d4915ce67d90a5a71ac0786169fd317"
+    },
+    {
+      "path": "/jobs/catalog/live",
+      "status": 200,
+      "sha256": "6f6ef4637f9fa9b790e302f65ccdd0ad6d8f70dbe141e617c4cfc5cf672ed943"
+    },
+    {
+      "path": "/pipeline",
+      "status": 200,
+      "sha256": "b2cc68bfcba4c2776fd43332bfead29ef7029230a053f49ff5c9524734a42cf4"
+    },
+    {
+      "path": "/pipeline/live",
+      "status": 200,
+      "sha256": "3bcc12c09ae0e5a28b71888e9b0613495df856d1d6009876dc8bb5647b25b1f2"
+    },
+    {
+      "path": "/archive",
+      "status": 200,
+      "sha256": "48ffece8494c876bd0f2e96d1949e1fba491bd1cb995dfaf5c5bd886208db590"
+    },
+    {
+      "path": "/archive/live",
+      "status": 200,
+      "sha256": "89086e8464f6ee1d733a7f9728f682b118e6d32480e17cb1913bffe54867cf80"
+    },
+    {
+      "path": "/hevc-workbench",
+      "status": 200,
+      "sha256": "09f6c7dc263e00a56db8c010c1e16063a4f6e2a8529734b20fcbbff2a0cd2dde"
+    },
+    {
+      "path": "/hevc-workbench/live",
+      "status": 200,
+      "sha256": "f21e5e2b1db2a64c272e2159ee28bb9777280ae79115f579c7440ed11c45d83e"
+    },
+    {
+      "path": "/automatic-encoder",
+      "status": 200,
+      "sha256": "9fa2d3bc3ef90cfb84bcdda63f0b755dd9e0b90b0eff1ce754599f28c77e9d48"
+    },
+    {
+      "path": "/automatic-encoder/live?release_id=10317",
+      "status": 200,
+      "sha256": "93ebfbcd0b62b90b6e207870f55f4d2d0c5af86246aa2149bc144f787479f89e"
+    },
+    {
+      "path": "/settings",
+      "status": 200,
+      "sha256": "e3c1d7495953b876dae0b6d5a5bec2f5715782c3360d5b757dcbdbd522902f91"
+    },
+    {
+      "path": "/encoder-history",
+      "status": 200,
+      "sha256": "565bcfbccf36a0dfcbe5fdc16802acd3780567d20b583254d2117127ec6c2d44"
+    },
+    {
+      "path": "/encoder-history/live",
+      "status": 200,
+      "sha256": "4f4fd7541bb3bdbb7b9e3f4172c1da56e90163c43a08e0b1dd228a879c3fce59"
+    },
+    {
+      "path": "/static/automatic_encoder.js",
+      "status": 200,
+      "sha256": "fb97eb59e4f4a9bee9084ba3e4ff309fecacd324cb3ea7a3a2a768b384ebca4d"
+    },
+    {
+      "path": "/static/vendor/htmx-1.9.12.min.js",
+      "status": 200,
+      "sha256": "449317ade7881e949510db614991e195c3a099c4c791c24dacec55f9f4a2a452"
+    },
+    {
+      "path": "/releases?search=geo-only-validation",
+      "status": 200,
+      "sha256": "205b62c13d2a7051669a0d614e97ab4801f50ec0006a5052b71f84b879acc7ed"
+    },
+    {
+      "path": "/releases/live?search=geo-only-validation",
+      "status": 200,
+      "sha256": "dcdc404e1636f538b281bec726290283d02326ec2d61a25c08095efb490338db"
+    }
+  ],
+  "external_network_blocked": true
+}

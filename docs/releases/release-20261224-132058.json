@@ -1,0 +1,129 @@
+{
+  "status": "published",
+  "published": true,
+  "latest_changed": true,
+  "release": "release-20261224-132058",
+  "repository": "registry.mageek.su/al-torrent-tools",
+  "release_tag": "registry.mageek.su/al-torrent-tools:release-20261224-132058",
+  "latest_tag": "registry.mageek.su/al-torrent-tools:latest",
+  "digest": "sha256:6d8919ef3039eccce99971b796865d79b1d348beb45a16db4f544cd30870a62f",
+  "previous_latest_digest": "sha256:3a51c93ee1c7d466539b9bcaf695dc72efe6b43b59df159c7639ef55171920bc",
+  "verified_utc": "2026-12-24T06:23:38Z",
+  "platforms": [
+    "linux/arm64",
+    "linux/amd64"
+  ],
+  "git_commit": "e73ebb9e933ce05322482e2bee15b1a1e2d0e68d",
+  "image_git_sha": "e73ebb9",
+  "working_tree_included": false,
+  "build_time_utc": "2026-12-24T06:20:58Z",
+  "release_tag_timezone": "Asia/Novosibirsk",
+  "runtime_target": "runtime",
+  "base_image": "docker.io/library/python:3.15.1-slim-trixie",
+  "base_image_digest": "sha256:533b0b2f9b5d46fd097091cf826f27902f1d6c3bca714b6dc74551356aa97a51",
+  "source_files": 177,
+  "full_source_files": 295,
+  "qa_results": {
+    "tests": 1963,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 1,
+    "passed": 1962,
+    "duration_sec": 78.043,
+    "postgres_major": 16,
+    "platform": "linux/arm64"
+  },
+  "skip_reason": "Optional MiniJinja experiment ran in the local test environment",
+  "local_qa": {
+    "passed": 1981,
+    "skipped": 0,
+    "warnings": 1,
+    "postgres_major": 16,
+    "python": "3.15.3"
+  },
+  "architectures": {
+    "arm64": {
+      "runtime": true,
+      "architecture": "aarch64",
+      "source_files": 177,
+      "build_time": "2026-12-24T06:20:58Z",
+      "git_sha": "e73ebb9",
+      "python": "3.15.1",
+      "mediainfo": "26.10",
+      "native": true,
+      "http": true,
+      "migration": "0029_backoffice_torrent_cache",
+      "http_requests": 26,
+      "image_digest": "sha256:d22907ceb72df2987aabc62458439051976522d506439dde18467d46f831d118"
+    },
+    "amd64": {
+      "runtime": true,
+      "architecture": "x86_64",
+      "source_files": 177,
+      "build_time": "2026-12-24T06:20:58Z",
+      "git_sha": "e73ebb9",
+      "python": "3.15.1",
+      "mediainfo": "26.10",
+      "native": false,
+      "http": true,
+      "migration": "0029_backoffice_torrent_cache",
+      "http_requests": 26,
+      "image_digest": "sha256:b9f094689668917c17cce8104fcf447b0882f03a408447a9a53905e103f70489"
+    }
+  },
+  "validation": {
+    "latest_matches_release": true,
+    "runtime_ok": true,
+    "qa_ok": true,
+    "full_source_snapshot_unchanged": true,
+    "source_bytes_match_clean_git_snapshot": true,
+    "dotenv_absent": true,
+    "pip_check_passed": true,
+    "amd64_execution": "emulated",
+    "probe_sources": "docs/releases/release-20261026-155046",
+    "http_probe_extension": "Simulate an HEVC alert after 15 minutes, complete hashing in a new session and recover an interrupted edit for the same Telegram message. Check the original links, order and cutoff in both lists."
+  },
+  "regression": {
+    "case": "Update the original HEVC overdue alert after slow hashing finishes",
+    "environment": "Isolated PostgreSQL 16 with a synthetic version history and simulated receipts. Telegram HTTP responses mocked in pytest.",
+    "overdue_files": {
+      "synthetic": true,
+      "tid": 41275,
+      "overdue_hours": 165,
+      "wait_for_files": true,
+      "partial_held": true,
+      "changed": 1,
+      "new": 2,
+      "timeout_minutes": 15,
+      "edit_after_minutes": 61,
+      "same_message_id": true,
+      "expired_edit_recovered": true,
+      "original_sends": 1,
+      "telegram_network": false
+    },
+    "file_wait_limit_seconds": 900,
+    "file_recheck_seconds": 30,
+    "tests": [
+      "backend/tests/test_hevc_notifications.py::test_slow_avc_edits_original_message_across_restart_and_lost_reply",
+      "backend/tests/test_hevc_notifications.py::test_slow_avc_no_changes_edits_each_chat_once",
+      "backend/tests/test_hevc_notifications.py::test_timeout_edit_cancelled_if_pair_or_access_changes",
+      "backend/tests/test_telegram_outbox_delivery.py::test_expired_hevc_edit_can_resume_but_send_still_requires_manual_review",
+      "backend/tests/test_telegram_outbox_delivery.py::test_deleted_or_invalid_edit_target_never_sends_replacement",
+      "backend/tests/test_hash_completion.py::test_overdue_outbox_delivers_only_settled_changes_once"
+    ]
+  },
+  "production_services_updated": false,
+  "cleanup": {
+    "runtime": {
+      "all_owned_containers_removed": true,
+      "all_owned_networks_removed": true,
+      "volumes_created": false
+    },
+    "qa": {
+      "all_owned_containers_removed": true,
+      "all_owned_networks_removed": true,
+      "volumes_created": false
+    }
+  },
+  "evidence_directory": "docs/releases/release-20261224-132058"
+}
