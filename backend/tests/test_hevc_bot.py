@@ -261,6 +261,31 @@ def test_changes_compare_confirmed_baseline_to_current_through_full_chain() -> N
     ]
 
 
+def test_extended_batch_with_reused_id_cannot_be_its_own_baseline() -> None:
+    archives = [
+        _hevc_archive(archive_id=1, torrent_id=110, info_hash="hevc", codec="HEVC",
+                      created_at=datetime(2026, 12, 12), episodes="1-10"),
+        _hevc_archive(archive_id=2, torrent_id=100, info_hash="base", codec="AVC",
+                      created_at=datetime(2026, 12, 11), episodes="1-10", superseded=True),
+        _hevc_archive(archive_id=3, torrent_id=100, info_hash="middle", codec="AVC",
+                      created_at=datetime(2026, 12, 17), episodes="1-11", superseded=True),
+        _hevc_archive(archive_id=4, torrent_id=100, info_hash="current", codec="AVC",
+                      created_at=datetime(2026, 12, 24), episodes="1-12"),
+    ]
+    files = [
+        _hevc_file("base", "10.mkv", "new", 100),
+        _hevc_file("middle", "10.mkv", "changed", 100),
+        _hevc_file("middle", "11.mkv", "new", 100),
+        _hevc_file("current", "10.mkv", "ok", 100),
+        _hevc_file("current", "11.mkv", "ok", 100),
+        _hevc_file("current", "12.mkv", "new", 100),
+    ]
+    item = _hevc_item(current_archive_id=4, current_torrent_id=100, hevc_archive_id=1, episodes="1-12")
+    assert _run_changes(archives, files, item) == [
+        ("10.mkv", "10.mkv", "changed"), ("11.mkv", "11.mkv", "new"), ("12.mkv", "12.mkv", "new"),
+    ]
+
+
 def test_changes_are_empty_without_avc_baseline() -> None:
     hevc = _hevc_archive(
         archive_id=1,
@@ -540,7 +565,6 @@ def _mebius_dust_file_state(
             )
         ],
         active_hashes=active_hashes or set(),
-        disk_hashes_by_path={},
     )
     return changes[7], 7 in checking_ids
 
@@ -577,9 +601,9 @@ def test_hevc_file_state_reads_checking_from_db_without_disk(monkeypatch) -> Non
     ]
     db = MagicMock()
     db.scalars.return_value.all.side_effect = [
-        files,
         [],  # hash jobs
-        [],  # disk hashes
+        [],  # pipelines
+        files,
     ]
     changes, checking_ids = mod._file_state_by_release(db, [7], archives, items)
     assert 7 in checking_ids
@@ -668,7 +692,6 @@ def test_checking_in_historical_or_hevc_does_not_hide_current_changes() -> None:
             )
         ],
         active_hashes=set(),
-        disk_hashes_by_path={},
     )
     checking = 7 in checking_ids
     changes = changes[7]
@@ -768,7 +791,6 @@ def test_current_avc_db_checking_hides_changed_without_hash_job_or_disk() -> Non
             )
         ],
         active_hashes=set(),
-        disk_hashes_by_path={},
     )
     row = HevcReleaseStatus(
         release_id=7,
@@ -1048,7 +1070,7 @@ def _mock_status_rows(monkeypatch, items: list[UnpairedAvc]) -> None:
     }
     monkeypatch.setattr(
         "app.services.hevc_bot._load_release_rows",
-        lambda db: (archives, releases),
+        lambda db, release_id=None: (archives, releases),
     )
     monkeypatch.setattr(
         "app.services.hevc_bot.find_unpaired_avc",
@@ -1190,7 +1212,7 @@ def test_release_detail_ignored_only_avc_uses_neutral_text(monkeypatch) -> None:
     )
     monkeypatch.setattr(
         "app.services.hevc_bot._load_release_rows",
-        lambda db: ([archive], {7: release}),
+        lambda db, release_id=None: ([archive], {7: release}),
     )
     monkeypatch.setattr(
         "app.services.hevc_bot.find_unpaired_avc",
@@ -1233,7 +1255,7 @@ def test_release_detail_uses_release_titles_not_concatenated_anime_name(
     )
     monkeypatch.setattr(
         "app.services.hevc_bot._load_release_rows",
-        lambda db: ([archive], {7: release}),
+        lambda db, release_id=None: ([archive], {7: release}),
     )
     monkeypatch.setattr(
         "app.services.hevc_bot.find_unpaired_avc",
@@ -1343,7 +1365,7 @@ def test_overdue_nickname_filter_is_exact_and_case_insensitive(monkeypatch) -> N
     )
     monkeypatch.setattr(
         "app.services.hevc_bot._load_release_rows",
-        lambda db: ([archive], {7: release}),
+        lambda db, release_id=None: ([archive], {7: release}),
     )
     monkeypatch.setattr(
         "app.services.hevc_bot.find_unpaired_avc",
@@ -1384,7 +1406,7 @@ def test_overdue_notification_routes_to_hevc_groups_with_transition_dedupe(
     )
     monkeypatch.setattr(
         "app.services.hevc_notifications.query_release_detail",
-        lambda db, release_id: detail,
+        lambda db, release_id, **kwargs: detail,
     )
     db = MagicMock()
     db.scalar.return_value = None
@@ -1435,7 +1457,7 @@ def test_overdue_notification_includes_admin_button_when_template_set(monkeypatc
     )
     monkeypatch.setattr(
         "app.services.hevc_notifications.query_release_detail",
-        lambda db, release_id: detail,
+        lambda db, release_id, **kwargs: detail,
     )
     monkeypatch.setattr(
         "app.services.hevc_notifications.get_setting_value",
@@ -1486,7 +1508,7 @@ def test_overdue_notification_skips_admin_button_without_template(monkeypatch) -
     )
     monkeypatch.setattr(
         "app.services.hevc_notifications.query_release_detail",
-        lambda db, release_id: detail,
+        lambda db, release_id, **kwargs: detail,
     )
     monkeypatch.setattr(
         "app.services.hevc_notifications.get_setting_value",
@@ -1614,7 +1636,7 @@ def test_notification_is_queued_even_while_bot_disabled_and_fits_limit(
     )
     monkeypatch.setattr(
         "app.services.hevc_notifications.query_release_detail",
-        lambda db, release_id: detail,
+        lambda db, release_id, **kwargs: detail,
     )
     db = MagicMock()
     db.scalar.return_value = None
@@ -1651,7 +1673,7 @@ def test_parallel_overdue_sync_shares_transition_key(monkeypatch) -> None:
     )
     monkeypatch.setattr(
         "app.services.hevc_notifications.query_release_detail",
-        lambda db, release_id: detail,
+        lambda db, release_id, **kwargs: detail,
     )
     db = MagicMock()
     seen_keys: set[str] = set()
@@ -1714,7 +1736,7 @@ def test_each_new_overdue_avc_gets_its_own_dedupe_key(monkeypatch) -> None:
     )
     monkeypatch.setattr(
         "app.services.hevc_notifications.query_release_detail",
-        lambda db, release_id: detail,
+        lambda db, release_id, **kwargs: detail,
     )
     db = MagicMock()
     db.scalar.return_value = None

@@ -144,18 +144,28 @@ def set_bot_cooldown(db: Session, *, bot_key: str, until: datetime) -> None:
 
 
 def claim_next_outbox(db: Session, *, bot_key: str, now: datetime | None = None) -> OutboxClaim | None:
-    current = now or utcnow()
-    cooldown = _cooldown_until(_lock_cooldown(db, bot_key))
-    if cooldown is not None and cooldown > current:
-        db.commit()
-        return None
-    row = db.scalar(select(TelegramOutbox).where(
-        TelegramOutbox.bot_key == bot_key, TelegramOutbox.status == OUTBOX_PENDING, _due(current),
-    ).order_by(func.coalesce(TelegramOutbox.next_attempt_at, TelegramOutbox.created_at), TelegramOutbox.id)
-        .limit(1).with_for_update(skip_locked=True).execution_options(populate_existing=True))
-    if row is None:
-        db.commit()
-        return None
+    while True:
+        current = now or utcnow()
+        cooldown = _cooldown_until(_lock_cooldown(db, bot_key))
+        if cooldown is not None and cooldown > current:
+            db.commit()
+            return None
+        row = db.scalar(select(TelegramOutbox).where(
+            TelegramOutbox.bot_key == bot_key, TelegramOutbox.status == OUTBOX_PENDING, _due(current),
+        ).order_by(func.coalesce(TelegramOutbox.next_attempt_at, TelegramOutbox.created_at), TelegramOutbox.id)
+            .limit(1).with_for_update(skip_locked=True).execution_options(populate_existing=True))
+        if row is None:
+            db.commit()
+            return None
+        payload = row.payload_json
+        if (bot_key == "hevc" and isinstance(payload, dict) and payload.get("kind") == "hevc_overdue"
+                and "pending_file_check" in payload):
+            from app.services.hevc_notifications import prepare_overdue_files
+            if not prepare_overdue_files(db, row, now=current):
+                # Waiting for the AVC is not a delivery attempt. Let other messages through.
+                db.commit()
+                continue
+        break
     token = uuid4().hex
     row.status, row.claim_token = OUTBOX_SENDING, token
     row.lease_until = current + timedelta(seconds=LEASE_SECONDS)

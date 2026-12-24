@@ -16,15 +16,16 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.db.base import Base
 from app.db.models import (
-    EncoderFileReadiness, FileChangeEvent, Job, JobLog, PipelineEvent,
+    EncoderFileReadiness, FileChangeEvent, Job, JobLog, PipelineEvent, TelegramOutbox,
     TorrentArchive, TorrentFile, TorrentPipeline,
 )
 from app.jobs.hash_torrent import run_hash_torrent
 from app.jobs.waiting_slave_retry import run_waiting_slave_retry
-from app.services import file_tracker, job_runner
+from app.services import file_tracker, hevc_bot, hevc_notifications, job_runner, telegram_outbox
 from app.services.file_hasher import hash_file_against_torrent, hash_file_blake3
 from app.services.file_tracker import FileTrackerService
 from app.services.hevc_bot import format_release_detail, query_release_detail
+from app.services.hevc_pairing import sync_hevc_pair_events_for_release
 from app.services.pipeline import TorrentPipelineService
 from app.services.qbittorrent import torrent_info_hash
 from app.services.torrent_files_meta import extract_qb_file_priorities
@@ -117,6 +118,43 @@ def release(tmp_path, monkeypatch):
             read_layout=read_layout,
         )
     engine.dispose()
+
+
+def test_overdue_outbox_delivers_only_settled_changes_once(release, monkeypatch):
+    db = release.db
+    clock = datetime(2026, 12, 18)
+    for module in (hevc_notifications, hevc_bot, telegram_outbox):
+        monkeypatch.setattr(module, "utcnow", lambda: clock)
+    monkeypatch.setattr(hevc_notifications, "list_approved_group_ids", lambda *a, **kw: [-1001])
+    monkeypatch.setattr("app.services.telegram_access.hevc_recipient_is_approved", lambda *a: True)
+    monkeypatch.setattr(telegram_outbox, "resolve_telegram_bot_settings", lambda *a: SimpleNamespace(
+        enabled=True, token="test", api_base_url="https://example.invalid",
+    ))
+    sent = []
+
+    async def send(**kwargs):
+        assert not db.in_transaction()
+        sent.append(kwargs["payload"]["text"])
+        return 77
+
+    monkeypatch.setattr(telegram_outbox, "send_outbox_message", send)
+    release.priorities.update(dict.fromkeys(range(11), 1))
+    release.progress.update(dict.fromkeys(range(11), 1.0))
+    FileTrackerService(db).sync_torrent_composition(**release.params, notify=False)
+    assert sync_hevc_pair_events_for_release(db, 10308, now=clock) == 1
+    assert asyncio.run(telegram_outbox.drain_outbox(db, bot_key="hevc"))["sent"] == 0
+    assert not sent
+    assert release.run().status == "success"
+    clock = datetime(2026, 12, 18, 0, 1)
+    assert asyncio.run(telegram_outbox.drain_outbox(db, bot_key="hevc"))["sent"] == 1
+    assert asyncio.run(telegram_outbox.drain_outbox(db, bot_key="hevc"))["sent"] == 0
+    [text] = sent
+    for n in range(7, 11):
+        assert f"✏️ {_name(n)} — changed" in text
+    assert f"➕ {_name(11)} — new" in text
+    assert _name(6) not in text and "просрочка 24 ч" in text
+    row = db.scalars(select(TelegramOutbox).where(TelegramOutbox.bot_key == "hevc")).one()
+    assert (row.status, row.attempts, row.telegram_message_id) == ("sent", 1, 77)
 
 
 @pytest.mark.parametrize("late", ["partial", "partial_with_old", "late_with_neighbor", "missing", "old_size"])

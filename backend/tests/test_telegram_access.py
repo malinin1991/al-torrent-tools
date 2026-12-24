@@ -536,7 +536,7 @@ def test_overdue_enqueue_survives_dedupe_integrity_error(monkeypatch) -> None:
     )
     monkeypatch.setattr(
         "app.services.hevc_notifications.query_release_detail",
-        lambda db, release_id: HevcReleaseStatus(
+        lambda db, release_id, **kwargs: HevcReleaseStatus(
             release_id=9,
             alias="show",
             title="Show",

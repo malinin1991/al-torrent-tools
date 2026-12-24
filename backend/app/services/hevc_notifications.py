@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import logging
 
 from sqlalchemy import select
@@ -19,9 +19,11 @@ from app.services.hevc_pairing import (
     sync_hevc_pair_events_for_release,
 )
 from app.services.hevc_bot import (
+    HevcReleaseStatus,
     TELEGRAM_TEXT_LIMIT,
     format_release_detail,
     query_release_detail,
+    release_detail_header,
     telegram_text_length,
     _release_link,
 )
@@ -35,6 +37,8 @@ logger = logging.getLogger(__name__)
 
 # 2026-10-01 00:00 Asia/Novosibirsk; в БД даты naive UTC.
 MISSING_RELEASE_ADDED_SINCE = datetime(2026, 9, 30, 17)
+OVERDUE_FILE_WAIT = timedelta(minutes=15)
+OVERDUE_FILE_RECHECK = timedelta(seconds=30)
 
 
 def sync_overdue_notifications(db: Session, *, now: datetime | None = None) -> int:
@@ -263,6 +267,42 @@ def _release_reply_markup(db: Session, release_id: int) -> dict:
     return {"inline_keyboard": [row]}
 
 
+def _overdue_pair(row: HevcReleaseStatus) -> dict[str, int | str | None]:
+    item = row.items[0]
+    return {
+        "avc_archive_id": item.archive_id,
+        "avc_torrent_id": item.torrent_id,
+        "hevc_archive_id": item.paired_hevc_archive_id,
+        "hevc_info_hash": item.paired_hevc_info_hash,
+    }
+
+
+def prepare_overdue_files(db: Session, message: TelegramOutbox, *, now: datetime) -> bool:
+    """Под блокировкой pending-строки: дождаться состава, сохранив снимок события."""
+    payload = dict(message.payload_json)
+    pending = payload.pop("pending_file_check")
+    deadline = message.created_at + OVERDUE_FILE_WAIT
+    try:
+        # Ошибка чтения одной карточки не должна останавливать очередь профиля.
+        with db.begin_nested():
+            row = query_release_detail(db, payload["release_id"], avc_info_hash=payload["info_hash"])
+            waiting = False
+            if row is not None and _overdue_pair(row) == pending["pair"]:
+                waiting = row.changes_checking
+                if not waiting:
+                    payload["text"] = format_release_detail(row, header=pending["header"])
+    except Exception:
+        logger.exception("Не удалось обновить список файлов для HEVC-уведомления %s", message.id)
+        waiting = True
+    if waiting and now < deadline:
+        message.next_attempt_at = min(now + OVERDUE_FILE_RECHECK, deadline)
+        return False
+    # При смене пары или таймауте остаётся исходная карточка с /status.
+    # Повтор после ошибки Telegram отправляет тот же снимок.
+    message.payload_json = payload
+    return True
+
+
 def enqueue_overdue_event_notifications(
     db: Session,
     event: PipelineEvent,
@@ -286,14 +326,14 @@ def enqueue_overdue_event_notifications(
     prev_event_id = details.get("prev_hevc_status_event_id")
     if not isinstance(prev_event_id, int):
         prev_event_id = 0
-    row = query_release_detail(db, release_id)
+    row = query_release_detail(db, release_id, avc_info_hash=info_hash)
     if row is None:
         return 0
-    heading = "🔔 <b>Новая просрочка HEVC</b>\n\n"
-    text = heading + format_release_detail(
-        row,
-        max_len=TELEGRAM_TEXT_LIMIT - telegram_text_length(heading),
-    )
+    header = ["🔔 <b>Новая просрочка HEVC</b>", "", *release_detail_header(row)]
+    text = format_release_detail(row, header=header)
+    pending = {}
+    if row.changes_checking:
+        pending["pending_file_check"] = {"pair": _overdue_pair(row), "header": header}
     queued = 0
     for chat_id in list_approved_group_ids(db, bot_key=HEVC_BOT_KEY):
         dedupe_key = overdue_transition_dedupe_key(
@@ -321,7 +361,8 @@ def enqueue_overdue_event_notifications(
                         dedupe_key=dedupe_key,
                         chat_id=str(chat_id),
                         payload_json={
-                            "text": text[:4096],
+                            "text": text,
+                            **pending,
                             "parse_mode": "HTML",
                             "disable_web_page_preview": True,
                             "kind": "hevc_overdue",

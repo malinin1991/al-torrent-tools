@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.db.base import Base
 from app.db.models import (
+    Job,
     PipelineEvent,
     TelegramBotAccess,
     TelegramOutbox,
@@ -21,7 +22,7 @@ from app.db.models import (
 )
 from app.jobs import hash_torrent
 from app.services.file_tracker import TrackTorrentResult
-from app.services import hevc_notifications as notifications
+from app.services import hevc_bot, hevc_notifications as notifications, telegram_outbox
 from app.services.hevc_bot import HevcReleaseStatus
 from app.services.hevc_pairing import sync_hevc_pair_events_for_release
 
@@ -38,7 +39,7 @@ def db(monkeypatch):
     monkeypatch.setattr(
         notifications,
         "query_release_detail",
-        lambda db, rid: HevcReleaseStatus(
+        lambda db, rid, **kwargs: HevcReleaseStatus(
             release_id=rid,
             alias=f"show-{rid}",
             title="Новое аниме",
@@ -92,7 +93,7 @@ def archive(db, *, tid=10, rid=1, codec="AVC", episodes="1-2", created=None, **k
 
 
 def file(db, row, name="01.mkv", **kwargs):
-    defaults = {"selected": True, "media_present": True, "is_checking": False}
+    defaults = {"selected": True, "media_present": True, "is_checking": False, "ui_status": "new"}
     defaults.update(kwargs)
     item = TorrentFile(
         info_hash=row.info_hash,
@@ -100,7 +101,6 @@ def file(db, row, name="01.mkv", **kwargs):
         release_id=row.release_id,
         relative_path=name,
         full_path=f"/anilibria/{name}",
-        ui_status="new",
         **defaults,
     )
     db.add(item)
@@ -115,6 +115,122 @@ def announce(db, row, count=1):
         info_hash=row.info_hash,
         hashed_files=count,
     )
+
+
+NOW = datetime(2026, 12, 24, 4, 46)
+
+
+@pytest.fixture
+def overdue_avc(db, monkeypatch):
+    """Новый 1-12 сразу наследует 165 ч просрочки от архивного 1-11."""
+    monkeypatch.setattr(notifications, "query_release_detail", hevc_bot.query_release_detail)
+    monkeypatch.setattr(notifications, "utcnow", lambda: NOW)
+    monkeypatch.setattr(hevc_bot, "utcnow", lambda: NOW)
+    base = archive(db, tid=41000, created=NOW - timedelta(days=12), episodes="1-10", api_present=False)
+    archive(db, tid=41001, created=NOW - timedelta(days=11), codec="HEVC", episodes="1-10")
+    old = archive(db, tid=41100, created=NOW - timedelta(hours=189), episodes="1-11", api_present=False)
+    current = archive(db, tid=41275, created=NOW, episodes="1-12")
+    file(db, base, "10.mkv")
+    file(db, old, "10.mkv", ui_status="changed")
+    file(db, old, "11.mkv")
+    db.add(TorrentPipeline(release_id=1, torrent_id=41275, info_hash=current.info_hash, status="master_added"))
+    db.commit()
+    return current
+
+
+def _queued_overdue(db):
+    assert sync_hevc_pair_events_for_release(db, 1, now=NOW) == 1
+    assert sync_hevc_pair_events_for_release(db, 1, now=NOW) == 0
+    row = db.scalars(select(TelegramOutbox)).one()
+    assert "AVC #41275" in row.payload_json["text"]
+    assert "просрочка 165 ч" in row.payload_json["text"]
+    return row
+
+
+def _hash_job(db, avc, status):
+    db.add(Job(type="hash_torrent", status=status, params_json={
+        "info_hash": avc.info_hash, "torrent_id": avc.torrent_id, "release_id": avc.release_id,
+    }))
+    db.commit()
+
+
+def test_overdue_before_composition_waits_for_verified_files(db, overdue_avc):
+    row = _queued_overdue(db)
+    assert "Изменений файлов после HEVC нет" not in row.payload_json["text"]
+    assert telegram_outbox.claim_next_outbox(db, bot_key="hevc", now=NOW) is None
+    assert row.attempts == 0 and row.status == "pending"
+    file(db, overdue_avc, "10.mkv", ui_status="ok")
+    file(db, overdue_avc, "11.mkv", ui_status="ok")
+    file(db, overdue_avc, "12 & final.mkv")
+    for minute, status in enumerate([None, "running", "partial"], start=1):
+        if status:
+            _hash_job(db, overdue_avc, status)
+        assert telegram_outbox.claim_next_outbox(db, bot_key="hevc", now=NOW + timedelta(minutes=minute)) is None
+    _hash_job(db, overdue_avc, "success")
+    claim = telegram_outbox.claim_next_outbox(db, bot_key="hevc", now=NOW + timedelta(minutes=4))
+    assert claim.attempts == 1
+    text = claim.payload["text"]
+    assert "✏️ 10.mkv — changed" in text
+    assert "➕ 11.mkv — new" in text and "➕ 12 &amp; final.mkv — new" in text
+    assert "просрочка 165 ч" in text and "24.12.2026 07:46 MSK" in text
+    assert row.payload_json["text"] == text
+
+
+@pytest.mark.parametrize("read_error", [False, True])
+def test_overdue_timeout_does_not_block_other_notifications(db, overdue_avc, monkeypatch, read_error):
+    row = _queued_overdue(db)
+    if read_error:
+        monkeypatch.setattr(notifications, "query_release_detail", MagicMock(side_effect=RuntimeError("read")))
+    db.add(TelegramOutbox(bot_key="hevc", chat_id="-1001", payload_json={"text": "next"}, created_at=NOW))
+    db.commit()
+    assert telegram_outbox.claim_next_outbox(db, bot_key="hevc", now=NOW).payload["text"] == "next"
+    claim = telegram_outbox.claim_next_outbox(db, bot_key="hevc", now=NOW + timedelta(minutes=15))
+    assert claim.id == row.id and claim.attempts == 1
+    assert "/status 1" in claim.payload["text"]
+    assert "Изменений файлов после HEVC нет" not in claim.payload["text"]
+
+
+def test_overdue_does_not_pick_up_successor_files(db, overdue_avc):
+    row = _queued_overdue(db)
+    overdue_avc.api_present = False
+    successor = archive(db, tid=41280, created=NOW, episodes="1-13")
+    file(db, successor, "13.mkv")
+    _hash_job(db, successor, "success")
+    claim = telegram_outbox.claim_next_outbox(db, bot_key="hevc", now=NOW + timedelta(minutes=15))
+    assert claim.id == row.id and "AVC #41275" in claim.payload["text"]
+    assert "13.mkv" not in claim.payload["text"] and "41280" not in claim.payload["text"]
+    assert "Изменений файлов после HEVC нет" not in claim.payload["text"]
+
+
+@pytest.mark.parametrize("with_archive", [True, False])
+def test_missing_baseline_does_not_report_all_new_or_no_changes(db, overdue_avc, with_archive):
+    base = db.scalar(select(TorrentArchive).where(TorrentArchive.torrent_id == 41000))
+    db.delete(db.scalar(select(TorrentFile).where(TorrentFile.info_hash == base.info_hash)))
+    if not with_archive:
+        db.delete(base)
+    file(db, overdue_avc, "10.mkv", ui_status="ok")
+    _hash_job(db, overdue_avc, "success")
+    message = _queued_overdue(db)
+    assert "Недостаточно данных" in message.payload_json["text"]
+    assert "10.mkv" not in message.payload_json["text"]
+    assert "Изменений файлов после HEVC нет" not in message.payload_json["text"]
+    assert "pending_file_check" not in message.payload_json
+
+
+def test_ready_overdue_uses_only_event_avc_and_survives_job_cleanup(db, overdue_avc):
+    file(db, overdue_avc, "10.mkv", ui_status="ok")
+    file(db, overdue_avc, "11.mkv", ui_status="ok")
+    file(db, overdue_avc, "12.mkv")
+    other = archive(db, tid=41276, created=NOW, episodes="13-14")
+    file(db, other, "13.mkv", is_checking=True)
+    pipeline = db.scalar(select(TorrentPipeline))
+    db.add(PipelineEvent(pipeline_id=pipeline.id, event_type="hash_done"))
+    db.commit()
+    message = _queued_overdue(db)
+    assert "pending_file_check" not in message.payload_json
+    assert "✏️ 10.mkv — changed" in message.payload_json["text"]
+    assert "41276" not in message.payload_json["text"]
+    assert len(hevc_bot.query_release_detail(db, 1).items) == 2
 
 
 def test_sla_passage_enqueues_once_without_api_changes(db):

@@ -12,8 +12,7 @@ from typing import Literal, Sequence
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.db.models import DiskFileHash, Release, ReleaseMember, TorrentArchive, TorrentFile
-from app.services.file_tracker import UI_STATUS_CHECKING, file_status_for_ui
+from app.db.models import Release, ReleaseMember, TorrentArchive, TorrentFile, TorrentPipeline
 from app.services.hevc_pairing import (
     HEVC_SLA_HOURS,
     UnpairedAvc,
@@ -21,14 +20,16 @@ from app.services.hevc_pairing import (
     batch_start_key,
     classify_archive_codec,
     find_unpaired_avc,
+    hevc_covers_avc_episodes,
     load_file_keys_by_archive_id,
     overdue_hours_past_sla,
     rip_family_key,
 )
 from app.services.job_runner import (
     STATUS_CANCELLED, STATUS_FAILED, STATUS_PARTIAL, STATUS_PENDING, STATUS_RUNNING,
-    STATUS_STOPPING, latest_hash_jobs,
+    STATUS_STOPPING, STATUS_SUCCESS, latest_hash_jobs,
 )
+from app.services.pipeline import resolve_files_stage_statuses
 from app.services.torrent_qb_meta import build_release_torrents_url
 from app.utils.datetime_fmt import utcnow
 
@@ -148,8 +149,13 @@ def aggregate_sticky_changes(files: Sequence[object]) -> list[StickyChange]:
     ]
 
 
-def _load_release_rows(db: Session) -> tuple[list[TorrentArchive], dict[int, Release]]:
-    archives = list(db.scalars(select(TorrentArchive)).all())
+def _load_release_rows(
+    db: Session, release_id: int | None = None,
+) -> tuple[list[TorrentArchive], dict[int, Release]]:
+    query = select(TorrentArchive)
+    if release_id is not None:
+        query = query.where(TorrentArchive.release_id == release_id)
+    archives = list(db.scalars(query).all())
     release_ids = sorted({int(row.release_id) for row in archives})
     if not release_ids:
         return archives, {}
@@ -255,17 +261,20 @@ def _changes_for_item(
 
     # Grace из pairing важен здесь: AVC, загруженный сразу после HEVC как часть
     # одной публикации, считается покрытым этим HEVC и может стать baseline.
+    # При расширении батча под старым ID или в окне парной загрузки
+    # одного порядка публикаций мало: HEVC 1-10 не покрывает AVC 1-11.
+    current_key = _archive_sequence_key(current_avc)
     baseline_candidates = [
-        row for row in lineage if not archive_is_newer_than_hevc(row, hevc)
+        row for row in lineage
+        if _archive_sequence_key(row) < current_key
+        and hevc_covers_avc_episodes(hevc.torrent_description, row.torrent_description)
+        and not archive_is_newer_than_hevc(row, hevc)
     ]
     if not baseline_candidates:
         return []
     baseline = max(baseline_candidates, key=_archive_sequence_key)
 
     baseline_key = _archive_sequence_key(baseline)
-    current_key = _archive_sequence_key(current_avc)
-    if baseline_key > current_key:
-        return []
     chain = sorted(
         (
             row
@@ -280,6 +289,9 @@ def _changes_for_item(
         for row in files_by_version.get(_archive_file_key(baseline), [])
         if str(row.relative_path or "")
     }
+    if not baseline_paths:
+        # Без состава опорной версии нельзя объявлять весь текущий AVC новым.
+        return []
     current_files = files_by_version.get(_archive_file_key(current_avc), [])
     statuses_by_path: dict[str, set[str]] = {}
     for version in chain[1:]:
@@ -313,57 +325,12 @@ def _changes_for_item(
     return sorted(result, key=lambda row: row.relative_path.casefold())
 
 
-def _current_avc_has_checking(
-    archives: Sequence[TorrentArchive],
-    files_by_version: dict[tuple[int, int, str], list[TorrentFile]],
-    item: UnpairedAvc,
-    *,
-    active_hashes: set[str],
-    disk_hashes_by_path: dict[str, DiskFileHash],
-) -> bool:
-    """Overlay checking только для файлов текущего сравниваемого AVC.
-
-    UI «проверка» на части состава (при ok на остальных) — is_checking в БД /
-    stored-hash overlay, а не только torrent-wide hash_torrent: активный hash
-    job пометил бы все ok/changed файлы как checking.
-    """
-    current_avc = next(
-        (row for row in archives if int(row.id) == item.archive_id),
-        None,
-    )
-    if current_avc is None:
-        return False
-    info_hash = str(current_avc.info_hash or "").strip().lower()
-    current_files = files_by_version.get(_archive_file_key(current_avc), [])
-    for row in current_files:
-        # Остаток .!qB у явно невыбранного файла не задерживает сводку.
-        # Неполные сведения о приоритетах обрабатываются статусом partial задания.
-        if getattr(row, "selected", True) is False:
-            continue
-        full_path = str(getattr(row, "full_path", None) or "")
-        disk_hash = disk_hashes_by_path.get(full_path)
-        status = file_status_for_ui(
-            relative_path=str(row.relative_path or ""),
-            full_path=row.full_path,
-            disk_hash=disk_hash,
-            hash_job_active=info_hash in active_hashes,
-            in_torrent=True,
-            ui_status=row.ui_status,
-            incomplete=False,
-            is_checking=bool(getattr(row, "is_checking", False)),
-        )
-        if status == UI_STATUS_CHECKING:
-            return True
-    return False
-
-
 def _aggregate_file_state(
     archives: Sequence[TorrentArchive],
     files: Sequence[TorrentFile],
     items: Sequence[UnpairedAvc],
     *,
     active_hashes: set[str],
-    disk_hashes_by_path: dict[str, DiskFileHash],
 ) -> tuple[dict[int, list[StickyChange]], set[int]]:
     files_by_version: dict[tuple[int, int, str], list[TorrentFile]] = {}
     for row in files:
@@ -371,16 +338,25 @@ def _aggregate_file_state(
 
     grouped: dict[int, list[StickyChange]] = {}
     checking_release_ids: set[int] = set()
+    by_id = {int(row.id): row for row in archives}
     for item in items:
         grouped.setdefault(item.release_id, []).extend(
             _changes_for_item(archives, files_by_version, item)
         )
-        if _current_avc_has_checking(
-            archives,
-            files_by_version,
-            item,
-            active_hashes=active_hashes,
-            disk_hashes_by_path=disk_hashes_by_path,
+        current = by_id.get(item.archive_id)
+        if current is None:
+            continue
+        key = _archive_file_key(current)
+        current_files = files_by_version.get(key, [])
+        # До проверки всей выбранной части даже new может оказаться переносом.
+        # История, HEVC и явный priority=0 не блокируют текущий AVC.
+        if (
+            key[2] in active_hashes
+            or (item.paired_hevc_archive_id is not None and not current_files)
+            or any(
+                getattr(f, "selected", True) is not False and getattr(f, "is_checking", False)
+                for f in current_files
+            )
         ):
             checking_release_ids.add(item.release_id)
     return (
@@ -405,19 +381,8 @@ def _changes_by_release(
             select(TorrentFile).where(TorrentFile.release_id.in_(release_ids))
         ).all()
     )
-    files_by_version: dict[tuple[int, int, str], list[TorrentFile]] = {}
-    for row in files:
-        files_by_version.setdefault(_archive_file_key(row), []).append(row)
-
-    grouped: dict[int, list[StickyChange]] = {}
-    for item in items:
-        grouped.setdefault(item.release_id, []).extend(
-            _changes_for_item(archives, files_by_version, item)
-        )
-    return {
-        release_id: aggregate_sticky_changes(rows)
-        for release_id, rows in grouped.items()
-    }
+    changes, _ = _aggregate_file_state(archives, files, items, active_hashes=set())
+    return changes
 
 
 def _file_state_by_release(
@@ -428,59 +393,55 @@ def _file_state_by_release(
 ) -> tuple[dict[int, list[StickyChange]], set[int]]:
     if not release_ids:
         return {}, set()
-    files = list(
-        db.scalars(
-            select(TorrentFile).where(TorrentFile.release_id.in_(release_ids))
-        ).all()
-    )
     current_archive_ids = {item.archive_id for item in items}
-    current_hashes = {
-        str(row.info_hash or "").strip().lower()
-        for row in archives
-        if int(row.id) in current_archive_ids and row.info_hash
+    current = {
+        int(row.id): _archive_file_key(row)
+        for row in archives if int(row.id) in current_archive_ids
     }
-    active_hashes: set[str] = set()
-    incomplete_hashes: set[str] = set()
-    if current_hashes:
-        jobs = latest_hash_jobs(
-            db, hashes=current_hashes,
-            statuses=(STATUS_PENDING, STATUS_RUNNING, STATUS_STOPPING,
-                      STATUS_PARTIAL, STATUS_FAILED, STATUS_CANCELLED),
-        )
-        for job in jobs:
-            params = job.params_json if isinstance(getattr(job, "params_json", None), dict) else {}
-            info_hash = str(params.get("info_hash") or "").strip().lower()
-            if job.status in {STATUS_PARTIAL, STATUS_FAILED, STATUS_CANCELLED}:
-                incomplete_hashes.add(info_hash)
-            else:
-                active_hashes.add(info_hash)
-
-    current_file_paths = {
-        str(row.full_path)
-        for row in files
-        if str(row.info_hash or "").strip().lower() in current_hashes and row.full_path
+    hashes = {key[2] for key in current.values() if key[2]}
+    jobs = latest_hash_jobs(
+        db, hashes=hashes,
+        statuses=(STATUS_PENDING, STATUS_RUNNING, STATUS_STOPPING,
+                  STATUS_PARTIAL, STATUS_FAILED, STATUS_CANCELLED, STATUS_SUCCESS),
+    ) if hashes else []
+    by_hash = {
+        str(job.params_json.get("info_hash") or "").strip().lower(): job
+        for job in jobs if isinstance(job.params_json, dict)
     }
-    disk_hashes_by_path: dict[str, DiskFileHash] = {}
-    if current_file_paths:
-        disk_hashes = db.scalars(
-            select(DiskFileHash).where(DiskFileHash.full_path.in_(current_file_paths))
-        ).all()
-        disk_hashes_by_path = {str(row.full_path): row for row in disk_hashes}
-    changes, checking = _aggregate_file_state(
-        archives,
-        files,
-        items,
-        active_hashes=active_hashes,
-        disk_hashes_by_path=disk_hashes_by_path,
+    checking: set[int] = set()
+    # sync_composition может уже выставить предварительный ok, когда
+    # hash_torrent ещё даже не поставлен. Старые jobs удаляются cleanup,
+    # поэтому принимаем также подтверждение hash_settle из аудита pipeline.
+    unverified = set()
+    for item in items:
+        if item.archive_id not in current or item.release_id in checking:
+            continue
+        rid, tid, info_hash = current[item.archive_id]
+        job = by_hash.get(info_hash)
+        if job is not None and job.params_json.get("torrent_id") in (None, tid):
+            if job.status != STATUS_SUCCESS:
+                checking.add(rid)
+        elif item.paired_hevc_archive_id is not None:
+            unverified.add((rid, tid, info_hash))
+    if unverified:
+        pipelines = db.scalars(select(TorrentPipeline).where(
+            TorrentPipeline.info_hash.in_({key[2] for key in unverified})
+        ).order_by(TorrentPipeline.id)).all()
+        latest = {_archive_file_key(p): p for p in pipelines if _archive_file_key(p) in unverified}
+        stages = resolve_files_stage_statuses(db, list(latest.values()))
+        checking.update(p.release_id for p in latest.values() if stages[p.id] != "success")
+    # Сначала проверяем завершение задания, затем читаем его результат.
+    # Иначе между запросами могут успеть записаться changed и success.
+    files = db.scalars(
+        select(TorrentFile).where(TorrentFile.release_id.in_(release_ids))
+    ).all()
+    changes, checking_files = _aggregate_file_state(
+        archives, files, items, active_hashes={
+            key for key, job in by_hash.items()
+            if job.status in {STATUS_PENDING, STATUS_RUNNING, STATUS_STOPPING}
+        },
     )
-    # Inventory может уже снять .!qB overlay. До успешного hash-settle
-    # provisional ok пропущенных файлов ещё не подтверждает совпадение.
-    checking.update(
-        int(row.release_id) for row in archives
-        if int(row.id) in current_archive_ids
-        and str(row.info_hash or "").strip().lower() in incomplete_hashes
-    )
-    return changes, checking
+    return changes, checking | checking_files
 
 
 def query_hevc_statuses(
@@ -584,14 +545,12 @@ def query_release_detail(
     release_id: int,
     *,
     now: datetime | None = None,
+    avc_info_hash: str | None = None,
 ) -> HevcReleaseStatus | None:
-    """Полное актуальное состояние релиза, включая mismatch и overdue."""
+    """Полная карточка либо один конкретный AVC для уведомления о переходе."""
     current = now or utcnow()
-    archives, releases = _load_release_rows(db)
-    release_archives = [
-        row for row in archives if int(row.release_id) == int(release_id)
-    ]
-    if not release_archives:
+    archives, releases = _load_release_rows(db, int(release_id))
+    if not archives:
         return None
     file_keys = load_file_keys_by_archive_id(db, archives)
     actual = find_unpaired_avc(
@@ -606,8 +565,16 @@ def query_release_detail(
         for item in all_pending
         if item.release_id == int(release_id)
     ]
+    if avc_info_hash is not None:
+        matching = {
+            row.id for row in archives
+            if row.info_hash.strip().lower() == avc_info_hash.strip().lower()
+        }
+        items = [item for item in items if item.archive_id in matching]
+        if not items:
+            return None
     release = releases.get(int(release_id))
-    archive = release_archives[0]
+    archive = archives[0]
     alias = (
         (release.release_alias if release is not None else None)
         or archive.release_alias
@@ -700,11 +667,7 @@ def split_release_list(
     return chunks
 
 
-def format_release_detail(
-    row: HevcReleaseStatus,
-    *,
-    max_len: int = TELEGRAM_TEXT_LIMIT,
-) -> str:
+def release_detail_header(row: HevcReleaseStatus) -> list[str]:
     lines = [
         f"🎬 <b>{_release_link(row)}</b>",
         f"Оригинальное название: {_html_or_dash(row.original_title)}",
@@ -732,14 +695,23 @@ def format_release_detail(
                 f"Загружен: {format_msk(item.upload_created_at or item.created_at)}",
             ]
         )
+    return lines
+
+
+def format_release_detail(
+    row: HevcReleaseStatus,
+    *,
+    max_len: int = TELEGRAM_TEXT_LIMIT,
+    header: list[str] | None = None,
+) -> str:
+    lines = header.copy() if header is not None else release_detail_header(row)
     visible_changes = [item for item in row.changes if item.status in {"new", "changed"}]
     if row.changes_checking:
-        lines.extend(
-            [
-                "",
-                "Изменения файлов после HEVC (sticky) появятся позже, так как новые файлы ещё не проверены.",
-            ]
-        )
+        lines.append("")
+        if header is not None:
+            lines.append(f"На момент просрочки проверка файлов ещё шла. Актуальная сводка — /status {row.release_id}")
+        else:
+            lines.append("Изменения файлов после HEVC (sticky) появятся позже, так как новые файлы ещё не проверены.")
     elif visible_changes:
         lines.extend(["", "<b>Изменения файлов после HEVC (sticky):</b>"])
         icon = {"new": "➕", "changed": "✏️"}
@@ -747,8 +719,10 @@ def format_release_detail(
             f"{icon[item.status]} {html.escape(item.basename)} — {item.status}"
             for item in visible_changes
         )
-    else:
+    elif row.changes:
         lines.extend(["", "Изменений файлов после HEVC нет."])
+    elif any(item.paired_hevc_archive_id is not None for item in row.items):
+        lines.extend(["", "Недостаточно данных об архивных версиях AVC для сравнения файлов после HEVC."])
     result: list[str] = []
     used = 0
     for line in lines:
