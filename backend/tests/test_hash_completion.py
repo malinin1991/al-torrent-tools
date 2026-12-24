@@ -120,7 +120,8 @@ def release(tmp_path, monkeypatch):
     engine.dispose()
 
 
-def test_overdue_outbox_delivers_only_settled_changes_once(release, monkeypatch):
+@pytest.mark.parametrize("slow", [False, True])
+def test_overdue_outbox_delivers_only_settled_changes_once(release, monkeypatch, slow):
     db = release.db
     clock = datetime(2026, 12, 18)
     for module in (hevc_notifications, hevc_bot, telegram_outbox):
@@ -134,7 +135,7 @@ def test_overdue_outbox_delivers_only_settled_changes_once(release, monkeypatch)
 
     async def send(**kwargs):
         assert not db.in_transaction()
-        sent.append(kwargs["payload"]["text"])
+        sent.append(kwargs["payload"])
         return 77
 
     monkeypatch.setattr(telegram_outbox, "send_outbox_message", send)
@@ -144,17 +145,30 @@ def test_overdue_outbox_delivers_only_settled_changes_once(release, monkeypatch)
     assert sync_hevc_pair_events_for_release(db, 10308, now=clock) == 1
     assert asyncio.run(telegram_outbox.drain_outbox(db, bot_key="hevc"))["sent"] == 0
     assert not sent
+    if slow:
+        clock = datetime(2026, 12, 18, 0, 15)
+        assert asyncio.run(telegram_outbox.drain_outbox(db, bot_key="hevc"))["sent"] == 1
+        assert "/status 10308" in sent[0]["text"] and "edit_message_id" not in sent[0]
+        assert _name(11) not in sent[0]["text"]
+        clock = datetime(2026, 12, 18, 1, 0)
+        assert asyncio.run(telegram_outbox.drain_outbox(db, bot_key="hevc"))["sent"] == 0
     assert release.run().status == "success"
-    clock = datetime(2026, 12, 18, 0, 1)
+    clock = datetime(2026, 12, 18, int(slow), 1)
     assert asyncio.run(telegram_outbox.drain_outbox(db, bot_key="hevc"))["sent"] == 1
     assert asyncio.run(telegram_outbox.drain_outbox(db, bot_key="hevc"))["sent"] == 0
-    [text] = sent
+    assert len(sent) == (2 if slow else 1)
+    if slow:
+        assert sent[1]["edit_message_id"] == 77
+        assert sent[1]["reply_markup"] == sent[0]["reply_markup"]
+    text = sent[-1]["text"]
+    assert "/status 10308" not in text
     for n in range(7, 11):
         assert f"✏️ {_name(n)} — changed" in text
     assert f"➕ {_name(11)} — new" in text
     assert _name(6) not in text and "просрочка 24 ч" in text
-    row = db.scalars(select(TelegramOutbox).where(TelegramOutbox.bot_key == "hevc")).one()
-    assert (row.status, row.attempts, row.telegram_message_id) == ("sent", 1, 77)
+    rows = db.scalars(select(TelegramOutbox).where(TelegramOutbox.bot_key == "hevc")).all()
+    assert len(rows) == len(sent)
+    assert all((row.status, row.attempts, row.telegram_message_id) == ("sent", 1, 77) for row in rows)
 
 
 @pytest.mark.parametrize("late", ["partial", "partial_with_old", "late_with_neighbor", "missing", "old_size"])

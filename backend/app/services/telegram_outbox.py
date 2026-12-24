@@ -1,7 +1,7 @@
 """Durable Telegram delivery with per-item leases and fenced outcomes.
 
-No database transaction is held across HTTP. Ambiguous delivery is not retried
-automatically: Telegram sendMessage has no client idempotency key.
+No database transaction is held across HTTP. Ambiguous sendMessage delivery
+requires manual review. Reapplying a fixed edit to the same message is safe.
 """
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ from app.utils.datetime_fmt import as_utc_iso, utcnow
 
 logger = logging.getLogger(__name__)
 OUTBOX_SENDING = "sending"
+HEVC_OVERDUE_EDIT = "hevc_overdue_edit"
 LEASE_SECONDS = 120
 HTTP_TOTAL_SECONDS = 25
 BOT_KEYS = frozenset({"primary", "hevc"})
@@ -158,10 +159,20 @@ def claim_next_outbox(db: Session, *, bot_key: str, now: datetime | None = None)
             db.commit()
             return None
         payload = row.payload_json
-        if (bot_key == "hevc" and isinstance(payload, dict) and payload.get("kind") == "hevc_overdue"
+        if (bot_key == "hevc" and isinstance(payload, dict)
+                and payload.get("kind") in ("hevc_overdue", HEVC_OVERDUE_EDIT)
                 and "pending_file_check" in payload):
             from app.services.hevc_notifications import prepare_overdue_files
-            if not prepare_overdue_files(db, row, now=current):
+            result = prepare_overdue_files(
+                db, row, now=current, editing=payload["kind"] == HEVC_OVERDUE_EDIT,
+            )
+            if result == "obsolete":
+                row.status = OUTBOX_CANCELLED
+                row.next_attempt_at = None
+                row.last_error_kind = "hevc_pair_changed"
+                row.last_error = "Исходная пара AVC и HEVC больше не актуальна"
+                _audit_outcome(db, row, row.status, error_kind=row.last_error_kind)
+            if result != "ready":
                 # Waiting for the AVC is not a delivery attempt. Let other messages through.
                 db.commit()
                 continue
@@ -207,6 +218,24 @@ def _audit_outcome(db: Session, row: Any, status: str, *, error_kind: str | None
         }, commit=False)
 
 
+def _enqueue_overdue_edit(db: Session, row: Any, message_id: int, now: datetime) -> None:
+    """Keep the original receipt and schedule its edit in the same transaction."""
+    payload = row.payload_json
+    if (not isinstance(payload, dict) or payload.get("kind") != "hevc_overdue"
+            or "pending_file_check" not in payload):
+        return
+    from app.services.hevc_notifications import OVERDUE_FILE_RECHECK
+
+    edit = dict(payload, kind=HEVC_OVERDUE_EDIT, edit_message_id=message_id)
+    # No sendable text until the original AVC is verified.
+    edit.pop("text", None)
+    db.add(TelegramOutbox(
+        pipeline_id=row.pipeline_id, bot_key=row.bot_key, chat_id=row.chat_id,
+        dedupe_key=f"{HEVC_OVERDUE_EDIT}:{row.id}", payload_json=edit,
+        status=OUTBOX_PENDING, created_at=now, next_attempt_at=now + OVERDUE_FILE_RECHECK,
+    ))
+
+
 def finalize_outbox(db: Session, outbox_id: int, claim_token: str | None, *, status: str,
                     error: str | None = None, error_kind: str | None = None,
                     next_attempt_at: datetime | None = None, message_id: int | None = None,
@@ -226,8 +255,12 @@ def finalize_outbox(db: Session, outbox_id: int, claim_token: str | None, *, sta
                  next_attempt_at=next_attempt_at if status == OUTBOX_PENDING else None,
                  sent_at=current if status == OUTBOX_SENT else None,
                  telegram_message_id=message_id if status == OUTBOX_SENT else None)
-            .returning(TelegramOutbox.id, TelegramOutbox.pipeline_id, TelegramOutbox.bot_key, TelegramOutbox.chat_id)).first()
+            .returning(TelegramOutbox.id, TelegramOutbox.pipeline_id, TelegramOutbox.bot_key,
+                       TelegramOutbox.chat_id, TelegramOutbox.payload_json)).first()
         if row is not None:
+            if (row.bot_key == "hevc" and status == OUTBOX_SENT
+                    and type(message_id) is int and message_id > 0):
+                _enqueue_overdue_edit(db, row, message_id, current)
             _audit_outcome(db, row, status, error_kind=error_kind)
         db.commit()
         return row is not None
@@ -239,17 +272,28 @@ def finalize_outbox(db: Session, outbox_id: int, claim_token: str | None, *, sta
 def recover_expired_claims(db: Session, *, bot_key: str, now: datetime | None = None) -> int:
     current = now or utcnow()
     try:
-        rows = db.execute(update(TelegramOutbox).where(
+        expired = update(TelegramOutbox).where(
             TelegramOutbox.bot_key == _bot_key(bot_key), TelegramOutbox.status == OUTBOX_SENDING,
             TelegramOutbox.lease_until <= current,
-        ).values(status=OUTBOX_FAILED, claim_token=None, lease_until=None, next_attempt_at=None,
-                 last_error_kind="delivery_unknown", last_error="Истёк срок отправки: доставка не подтверждена; повтор может создать дубль",
-                 updated_at=current)
-            .returning(TelegramOutbox.id, TelegramOutbox.pipeline_id, TelegramOutbox.bot_key, TelegramOutbox.chat_id)).all()
+        ).values(claim_token=None, lease_until=None, updated_at=current).returning(
+            TelegramOutbox.id, TelegramOutbox.pipeline_id, TelegramOutbox.bot_key, TelegramOutbox.chat_id,
+        )
+        edits = []
+        if bot_key == "hevc":
+            edits = db.execute(expired.where(
+                TelegramOutbox.payload_json["kind"].as_string() == HEVC_OVERDUE_EDIT,
+            ).values(status=OUTBOX_PENDING, next_attempt_at=current, last_error_kind="edit_interrupted",
+                     last_error="Обновление сообщения прервано, запланирован повтор")).all()
+            for edit in edits:
+                _audit_outcome(db, edit, OUTBOX_PENDING, error_kind="edit_interrupted")
+        rows = db.execute(expired.values(
+            status=OUTBOX_FAILED, next_attempt_at=None, last_error_kind="delivery_unknown",
+            last_error="Истёк срок отправки: доставка не подтверждена; повтор может создать дубль",
+        )).all()
         for row in rows:
             _audit_outcome(db, row, OUTBOX_FAILED, error_kind="delivery_unknown")
         db.commit()
-        return len(rows)
+        return len(rows) + len(edits)
     except Exception:
         db.rollback()
         raise
@@ -266,8 +310,20 @@ def _retry_after(value: Any) -> int | None:
 
 async def send_outbox_message(*, token: str, base_url: str, chat_id: str,
                               payload: dict[str, Any]) -> int:
-    body: dict[str, Any] = {"chat_id": chat_id, "text": payload.get("text") or "",
-                            "disable_web_page_preview": bool(payload.get("disable_web_page_preview", True))}
+    body: dict[str, Any] = {"chat_id": chat_id, "text": payload.get("text") or ""}
+    disable_preview = bool(payload.get("disable_web_page_preview", True))
+    editing = payload.get("kind") == HEVC_OVERDUE_EDIT
+    target = payload.get("edit_message_id")
+    if editing:
+        if type(target) is not int or target <= 0:
+            raise TelegramDeliveryError("Некорректный ID сообщения для правки", kind="permanent")
+        method = "editMessageText"
+        body.update(message_id=target, link_preview_options={"is_disabled": disable_preview})
+    else:
+        if "edit_message_id" in payload:
+            raise TelegramDeliveryError("Неизвестный тип правки сообщения", kind="permanent")
+        method = "sendMessage"
+        body["disable_web_page_preview"] = disable_preview
     if isinstance(payload.get("parse_mode"), str) and payload["parse_mode"].strip():
         body["parse_mode"] = payload["parse_mode"].strip()
     if isinstance(payload.get("reply_markup"), dict):
@@ -275,7 +331,7 @@ async def send_outbox_message(*, token: str, base_url: str, chat_id: str,
     try:
         async with asyncio.timeout(HTTP_TOTAL_SECONDS):
             async with httpx.AsyncClient(timeout=20.0) as client:
-                response = await client.post(build_telegram_api_url(base_url, token, "sendMessage"), json=body)
+                response = await client.post(build_telegram_api_url(base_url, token, method), json=body)
     except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
         raise TelegramDeliveryError(_safe_error(exc, token), kind="temporary") from None
     except (httpx.HTTPError, TimeoutError) as exc:
@@ -287,7 +343,7 @@ async def send_outbox_message(*, token: str, base_url: str, chat_id: str,
     if isinstance(data, dict) and data.get("ok") is True:
         result = data.get("result")
         message_id = result.get("message_id") if isinstance(result, dict) else None
-        if response.status_code == 200 and type(message_id) is int:
+        if response.status_code == 200 and type(message_id) is int and (not editing or message_id == target):
             return message_id
     if isinstance(data, dict) and data.get("ok") is False and type(data.get("error_code")) is int:
         code = data["error_code"]
@@ -295,6 +351,8 @@ async def send_outbox_message(*, token: str, base_url: str, chat_id: str,
         retry_after = _retry_after(parameters.get("retry_after")) if isinstance(parameters, dict) else None
         kind = "rate_limited" if code == 429 else "configuration" if code == 401 else "temporary" if code >= 500 else "permanent"
         description = data.get("description") or f"Telegram API {code}"
+        if editing and code == 400 and "message is not modified" in str(description).casefold():
+            return target
         if isinstance(parameters, dict) and type(parameters.get("migrate_to_chat_id")) is int:
             description = f"{description}; migrate_to_chat_id={parameters['migrate_to_chat_id']} (проверьте ACL и адресата)"
         raise TelegramDeliveryError(_safe_error(description, token), kind=kind, retry_after=retry_after, api_code=code)
@@ -342,7 +400,9 @@ async def drain_outbox(db: Session, *, bot_key: str = "primary", limit: int = 20
                 stats["sent"] += 1
             continue
         current = utcnow()
-        retryable = delivery_error.kind in {"temporary", "rate_limited"}
+        retryable = delivery_error.kind in {"temporary", "rate_limited"} or (
+            delivery_error.kind == "delivery_unknown" and payload.get("kind") == HEVC_OVERDUE_EDIT
+        )
         delay = max(retry_delay_seconds(claim.attempts, claim.id), delivery_error.retry_after or 0)
         deadline = current + timedelta(seconds=delay)
         # Cooldown lock precedes finalization; never acquire it while holding an item lock.

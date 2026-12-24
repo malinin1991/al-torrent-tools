@@ -2,8 +2,10 @@
 
 import asyncio
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.dialects.postgresql import JSONB
@@ -200,6 +202,117 @@ def test_overdue_does_not_pick_up_successor_files(db, overdue_avc):
     assert claim.id == row.id and "AVC #41275" in claim.payload["text"]
     assert "13.mkv" not in claim.payload["text"] and "41280" not in claim.payload["text"]
     assert "Изменений файлов после HEVC нет" not in claim.payload["text"]
+
+
+def test_slow_avc_edits_original_message_across_restart_and_lost_reply(db, overdue_avc, monkeypatch):
+    row = _queued_overdue(db)
+    clock = NOW + timedelta(minutes=15)
+    monkeypatch.setattr(telegram_outbox, "utcnow", lambda: clock)
+    monkeypatch.setattr(telegram_outbox, "resolve_telegram_bot_settings", lambda *a: SimpleNamespace(
+        enabled=True, token="test", api_base_url="https://example.invalid",
+    ))
+    requests = []
+
+    async def post(client, url, json):
+        requests.append((url.rsplit("/", 1)[1], json))
+        if len(requests) == 1:
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 513}})
+        if len(requests) == 2:
+            raise httpx.ReadTimeout("Lost reply")
+        return httpx.Response(400, json={
+            "ok": False, "error_code": 400, "description": "Bad Request: message is not modified",
+        })
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+
+    def drain():
+        with Session(db.get_bind(), autoflush=False) as fresh:
+            return asyncio.run(telegram_outbox.drain_outbox(fresh, bot_key="hevc"))
+
+    assert drain()["sent"] == 1
+    db.refresh(row)
+    assert row.telegram_message_id == 513 and row.status == "sent"
+    assert "/status 1" in requests[0][1]["text"]
+    file(db, overdue_avc, "10.mkv", ui_status="ok")
+    file(db, overdue_avc, "11.mkv", ui_status="ok")
+    file(db, overdue_avc, "12 & final.mkv")
+    _hash_job(db, overdue_avc, "partial")
+    clock += timedelta(hours=2)
+    assert drain()["sent"] == 0 and len(requests) == 1
+    _hash_job(db, overdue_avc, "success")
+    clock += timedelta(seconds=30)
+    assert drain()["failed"] == 1
+    clock += timedelta(minutes=2)
+    assert drain()["sent"] == 1
+    assert drain()["sent"] == 0
+    assert [method for method, _ in requests] == ["sendMessage", "editMessageText", "editMessageText"]
+    original, edited, repeated = [body for _, body in requests]
+    assert edited == repeated and edited["message_id"] == 513
+    assert edited["chat_id"] == original["chat_id"] == "-1001"
+    assert edited["reply_markup"] == original["reply_markup"]
+    assert edited["parse_mode"] == "HTML" and edited["link_preview_options"]["is_disabled"]
+    assert "просрочка 165 ч" in edited["text"] and "/status 1" not in edited["text"]
+    assert "10.mkv — changed" in edited["text"] and "12 &amp; final.mkv — new" in edited["text"]
+    edit = db.scalars(select(TelegramOutbox).where(TelegramOutbox.id != row.id)).one()
+    assert (edit.status, edit.attempts, edit.telegram_message_id) == ("sent", 2, 513)
+    assert row.payload_json["text"] == original["text"]
+
+
+def test_slow_avc_no_changes_edits_each_chat_once(db, overdue_avc):
+    chat = db.scalar(select(TelegramBotAccess).where(TelegramBotAccess.telegram_id == -1002))
+    chat.status = "approved"
+    prior = db.scalar(select(TorrentFile).where(
+        TorrentFile.torrent_id == 41100, TorrentFile.relative_path == "10.mkv",
+    ))
+    prior.ui_status = "ok"
+    db.commit()
+    assert sync_hevc_pair_events_for_release(db, 1, now=NOW) == 1
+    now = NOW + timedelta(minutes=15)
+    receipts = {"-1001": 44, "-1002": 78}
+    for _ in receipts:
+        claim = telegram_outbox.claim_next_outbox(db, bot_key="hevc", now=now)
+        assert claim.payload["kind"] == "hevc_overdue"
+        assert telegram_outbox.finalize_outbox(
+            db, claim.id, claim.token, status="sent", message_id=receipts[claim.chat_id], now=now,
+        )
+    file(db, overdue_avc, "10.mkv", ui_status="ok")
+    _hash_job(db, overdue_avc, "success")
+    now += timedelta(minutes=1)
+    edits = {}
+    for _ in receipts:
+        claim = telegram_outbox.claim_next_outbox(db, bot_key="hevc", now=now)
+        assert claim.payload["kind"] == "hevc_overdue_edit"
+        assert "Изменений файлов после HEVC нет." in claim.payload["text"]
+        edits[claim.chat_id] = claim.payload["edit_message_id"]
+        assert telegram_outbox.finalize_outbox(
+            db, claim.id, claim.token, status="sent", message_id=edits[claim.chat_id], now=now,
+        )
+    assert edits == receipts
+    assert telegram_outbox.claim_next_outbox(db, bot_key="hevc", now=now + timedelta(days=1)) is None
+
+
+@pytest.mark.parametrize("reason", ["avc", "hevc", "acl"])
+def test_timeout_edit_cancelled_if_pair_or_access_changes(db, overdue_avc, reason):
+    from app.services.telegram_access import cancel_pending_hevc_outbox
+
+    original = _queued_overdue(db)
+    now = NOW + timedelta(minutes=15)
+    claim = telegram_outbox.claim_next_outbox(db, bot_key="hevc", now=now)
+    assert telegram_outbox.finalize_outbox(db, claim.id, claim.token, status="sent", message_id=44, now=now)
+    assert not telegram_outbox.finalize_outbox(db, claim.id, claim.token, status="sent", message_id=99, now=now)
+    if reason == "avc":
+        overdue_avc.api_present = False
+        archive(db, tid=41276, created=NOW, episodes="1-13")
+    elif reason == "hevc":
+        archive(db, tid=41276, created=NOW, episodes="1-11", codec="HEVC")
+    else:
+        assert cancel_pending_hevc_outbox(db, -1001) == 1
+    db.commit()
+    assert telegram_outbox.claim_next_outbox(db, bot_key="hevc", now=now + timedelta(minutes=1)) is None
+    edit = db.scalars(select(TelegramOutbox).where(TelegramOutbox.id != original.id)).one()
+    assert (original.status, original.telegram_message_id) == ("sent", 44)
+    assert edit.status == "cancelled" and edit.attempts == 0
+    assert edit.last_error_kind == ("acl_rejected" if reason == "acl" else "hevc_pair_changed")
 
 
 @pytest.mark.parametrize("with_archive", [True, False])

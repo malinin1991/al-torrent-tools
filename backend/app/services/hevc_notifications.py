@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import logging
+from typing import Literal
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -277,30 +278,39 @@ def _overdue_pair(row: HevcReleaseStatus) -> dict[str, int | str | None]:
     }
 
 
-def prepare_overdue_files(db: Session, message: TelegramOutbox, *, now: datetime) -> bool:
-    """Под блокировкой pending-строки: дождаться состава, сохранив снимок события."""
+def prepare_overdue_files(
+    db: Session, message: TelegramOutbox, *, now: datetime, editing: bool,
+) -> Literal["ready", "waiting", "obsolete"]:
+    """Лимит ожидания относится только к первой отправке. Правка ждёт результата."""
     payload = dict(message.payload_json)
-    pending = payload.pop("pending_file_check")
+    pending = payload["pending_file_check"]
     deadline = message.created_at + OVERDUE_FILE_WAIT
+    waiting = False
     try:
         # Ошибка чтения одной карточки не должна останавливать очередь профиля.
         with db.begin_nested():
             row = query_release_detail(db, payload["release_id"], avc_info_hash=payload["info_hash"])
-            waiting = False
-            if row is not None and _overdue_pair(row) == pending["pair"]:
-                waiting = row.changes_checking
-                if not waiting:
-                    payload["text"] = format_release_detail(row, header=pending["header"])
+            if row is None or _overdue_pair(row) != pending["pair"]:
+                if editing:
+                    return "obsolete"
+            elif row.changes_checking:
+                waiting = True
+            else:
+                payload["text"] = format_release_detail(row, header=pending["header"])
     except Exception:
         logger.exception("Не удалось обновить список файлов для HEVC-уведомления %s", message.id)
         waiting = True
-    if waiting and now < deadline:
-        message.next_attempt_at = min(now + OVERDUE_FILE_RECHECK, deadline)
-        return False
-    # При смене пары или таймауте остаётся исходная карточка с /status.
-    # Повтор после ошибки Telegram отправляет тот же снимок.
+    if waiting:
+        if not editing and now >= deadline:
+            # После подтверждения sendMessage из этого снимка создаётся правка.
+            return "ready"
+        recheck = now + OVERDUE_FILE_RECHECK
+        message.next_attempt_at = recheck if editing else min(recheck, deadline)
+        return "waiting"
+    # При повторе запроса Telegram отправляем тот же готовый снимок.
+    del payload["pending_file_check"]
     message.payload_json = payload
-    return True
+    return "ready"
 
 
 def enqueue_overdue_event_notifications(

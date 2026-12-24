@@ -161,6 +161,23 @@ def test_recovery_manual_retry_requires_ack_and_preserves_dedupe_and_attempts(db
         out.retry_failed_outbox(db, row.id, acknowledge_unknown=True)
 
 
+def test_expired_hevc_edit_can_resume_but_send_still_requires_manual_review(db):
+    edit = enqueue(db, bot_key="hevc")
+    edit.payload_json = {"kind": "hevc_overdue_edit", "edit_message_id": 41, "text": "ready"}
+    send = enqueue(db, bot_key="hevc")
+    owner = out.claim_next_outbox(db, bot_key="hevc", now=NOW)
+    assert owner.id == edit.id
+    assert out.claim_next_outbox(db, bot_key="hevc", now=NOW).id == send.id
+    later = NOW + timedelta(seconds=121)
+    assert out.recover_expired_claims(db, bot_key="hevc", now=later) == 2
+    assert send.status == "failed" and send.last_error_kind == "delivery_unknown"
+    retry = out.claim_next_outbox(db, bot_key="hevc", now=later)
+    assert retry.id == edit.id and retry.token != owner.token and retry.payload == owner.payload
+    assert not out.finalize_outbox(db, edit.id, owner.token, status="sent", message_id=41, now=NOW)
+    assert out.finalize_outbox(db, edit.id, retry.token, status="sent", message_id=41, now=later)
+    assert out.claim_next_outbox(db, bot_key="hevc", now=later) is None
+
+
 @pytest.mark.parametrize("state", ["pending", "sending", "sent", "cancelled"])
 def test_retry_never_resurrects_nonfailed(db, state):
     configure(db)
@@ -386,6 +403,28 @@ def test_transport_failure_classification(monkeypatch, error, kind):
     with pytest.raises(out.TelegramDeliveryError) as exc:
         asyncio.run(out.send_outbox_message(token=TOKEN, base_url="https://isolated.invalid", chat_id="-1", payload={"text": "x"}))
     assert exc.value.kind == kind
+
+
+@pytest.mark.parametrize("target", [None, 0, True, "77", 77])
+def test_deleted_or_invalid_edit_target_never_sends_replacement(db, monkeypatch, target):
+    configure(db, bot_key="hevc")
+    approve(db)
+    row = enqueue(db, bot_key="hevc")
+    row.payload_json = {"kind": "hevc_overdue_edit", "edit_message_id": target, "text": "ready"}
+    db.commit()
+    methods = []
+
+    async def post(client, url, json):
+        methods.append(url.rsplit("/", 1)[1])
+        return httpx.Response(400, json={
+            "ok": False, "error_code": 400, "description": "Bad Request: message to edit not found",
+        })
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    assert asyncio.run(out.drain_outbox(db, bot_key="hevc"))["failed"] == 1
+    assert row.status == "failed" and row.last_error_kind == "permanent"
+    assert methods == (["editMessageText"] if target == 77 else [])
+    assert db.scalar(select(func.count()).select_from(TelegramOutbox)) == 1
 
 
 def test_send_receipt_and_error_scrubbing(monkeypatch, db):
