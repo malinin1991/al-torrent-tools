@@ -340,7 +340,8 @@ def test_pairing_once_and_probe_only_visible_page_and_bulk_queries(db, tmp_path,
 
 def test_search_ids_paths_clamping_and_stable_paging(db, tmp_path):
     first, _ = source(db, tmp_path, relative="A/specific.mkv")
-    source(db, tmp_path, rid=43)
+    # Поиск проверяет и путь. Случайный UUID каталога мог содержать «142».
+    source(db, tmp_path, rid=43, relative="B/other.mkv")
     assert listing(db, search="specific")["rows"][0]["file_id"] == first.id
     assert listing(db, search="142")["total"] == 1
     assert listing(db, search="show-43")["rows"][0]["release_id"] == 43
