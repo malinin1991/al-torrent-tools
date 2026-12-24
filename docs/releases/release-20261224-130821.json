@@ -1,0 +1,123 @@
+{
+  "status": "published",
+  "published": true,
+  "latest_changed": true,
+  "release": "release-20261224-130821",
+  "repository": "registry.mageek.su/al-torrent-tools",
+  "release_tag": "registry.mageek.su/al-torrent-tools:release-20261224-130821",
+  "latest_tag": "registry.mageek.su/al-torrent-tools:latest",
+  "digest": "sha256:3a51c93ee1c7d466539b9bcaf695dc72efe6b43b59df159c7639ef55171920bc",
+  "previous_latest_digest": "sha256:8ae64f8e8af27af8637d32484c0a4cc94701ad768ad4a67a61bd6166ac90f035",
+  "verified_utc": "2026-12-24T06:11:02Z",
+  "platforms": [
+    "linux/arm64",
+    "linux/amd64"
+  ],
+  "git_commit": "857eae8c8f1e6f98c5ce27d8be90b9be08429ba5",
+  "image_git_sha": "857eae8",
+  "working_tree_included": false,
+  "build_time_utc": "2026-12-24T06:08:21Z",
+  "release_tag_timezone": "Asia/Novosibirsk",
+  "runtime_target": "runtime",
+  "base_image": "docker.io/library/python:3.15.1-slim-trixie",
+  "base_image_digest": "sha256:533b0b2f9b5d46fd097091cf826f27902f1d6c3bca714b6dc74551356aa97a51",
+  "source_files": 177,
+  "full_source_files": 295,
+  "qa_results": {
+    "tests": 1951,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 1,
+    "passed": 1950,
+    "duration_sec": 71.842,
+    "postgres_major": 16,
+    "platform": "linux/arm64"
+  },
+  "skip_reason": "Optional MiniJinja experiment ran in the local test environment",
+  "local_qa": {
+    "passed": 1969,
+    "skipped": 0,
+    "warnings": 1,
+    "postgres_major": 16,
+    "python": "3.15.3"
+  },
+  "architectures": {
+    "arm64": {
+      "runtime": true,
+      "architecture": "aarch64",
+      "source_files": 177,
+      "build_time": "2026-12-24T06:08:21Z",
+      "git_sha": "857eae8",
+      "python": "3.15.1",
+      "mediainfo": "26.10",
+      "native": true,
+      "http": true,
+      "migration": "0029_backoffice_torrent_cache",
+      "http_requests": 26,
+      "image_digest": "sha256:22d5a636ff9274f9e9141a51d9a15cdcdcf105ce2582e2946c4b34e287e241ed"
+    },
+    "amd64": {
+      "runtime": true,
+      "architecture": "x86_64",
+      "source_files": 177,
+      "build_time": "2026-12-24T06:08:21Z",
+      "git_sha": "857eae8",
+      "python": "3.15.1",
+      "mediainfo": "26.10",
+      "native": false,
+      "http": true,
+      "migration": "0029_backoffice_torrent_cache",
+      "http_requests": 26,
+      "image_digest": "sha256:4d233fa283d06dc8834eef8a48f3f18ada3eb2241580c7c94ee31eb60237dbae"
+    }
+  },
+  "validation": {
+    "latest_matches_release": true,
+    "runtime_ok": true,
+    "qa_ok": true,
+    "full_source_snapshot_unchanged": true,
+    "source_bytes_match_clean_git_snapshot": true,
+    "dotenv_absent": true,
+    "pip_check_passed": true,
+    "amd64_execution": "emulated",
+    "probe_sources": "docs/releases/release-20261026-155046",
+    "http_probe_extension": "Exercise deferred HEVC alert delivery with a synthetic AVC and a partial hash job. Verify the 30-day cutoff, SLA ordering, nickname filtering, public links and full web history."
+  },
+  "regression": {
+    "case": "HEVC overdue alert before the new AVC file list and hashes are ready",
+    "environment": "Isolated PostgreSQL 16 with a synthetic version history. No production data or Telegram delivery.",
+    "overdue_files": {
+      "synthetic": true,
+      "tid": 41275,
+      "overdue_hours": 165,
+      "wait_for_files": true,
+      "partial_held": true,
+      "changed": 1,
+      "new": 2,
+      "attempts": 1,
+      "telegram_network": false
+    },
+    "file_wait_limit_seconds": 900,
+    "file_recheck_seconds": 30,
+    "tests": [
+      "backend/tests/test_hevc_notifications.py::test_overdue_before_composition_waits_for_verified_files",
+      "backend/tests/test_hevc_notifications.py::test_overdue_timeout_does_not_block_other_notifications",
+      "backend/tests/test_hevc_bot.py::test_extended_batch_with_reused_id_cannot_be_its_own_baseline",
+      "backend/tests/test_hash_completion.py::test_overdue_outbox_delivers_only_settled_changes_once"
+    ]
+  },
+  "production_services_updated": false,
+  "cleanup": {
+    "runtime": {
+      "all_owned_containers_removed": true,
+      "all_owned_networks_removed": true,
+      "volumes_created": false
+    },
+    "qa": {
+      "all_owned_containers_removed": true,
+      "all_owned_networks_removed": true,
+      "volumes_created": false
+    }
+  },
+  "evidence_directory": "docs/releases/release-20261224-130821"
+}
