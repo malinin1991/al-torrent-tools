@@ -325,6 +325,7 @@ class ReleaseGroup:
     is_blocked_by_geo: bool = False
     is_blocked_by_copyrights: bool = False
     source: str | None = None
+    source_checked_at: datetime | None = None
     is_hidden: bool = False
     is_abandoned: bool = False
     encoder_policy: dict[str, Any] = field(default_factory=dict)
@@ -394,6 +395,7 @@ class ArchivePageRow:
     created_at: datetime | None
     api_present: bool
     superseded: bool
+    return_notice: str | None = None
     files: list[ReleaseFileRow] = field(default_factory=list)
 
 
@@ -458,6 +460,8 @@ def build_archive_page_rows(db: Session, archives: list[TorrentArchive]) -> list
                 created_at=item.created_at,
                 api_present=bool(getattr(item, "api_present", True)),
                 superseded=bool(getattr(item, "superseded", False)),
+                return_notice=(item.qb_retirement.get("notice")
+                               if isinstance(getattr(item, "qb_retirement", None), dict) else None),
                 files=file_rows,
             )
         )
@@ -832,6 +836,7 @@ def list_release_groups(
                 is_blocked_by_geo=blocked_geo,
                 is_blocked_by_copyrights=blocked_copy,
                 source=meta.source if meta else None,
+                source_checked_at=meta.source_checked_at if meta else None,
                 is_hidden=bool(meta and meta.is_hidden),
                 is_abandoned=bool(meta and meta.is_abandoned),
                 torrents=active,

@@ -24,9 +24,13 @@ BACKOFFICE_TRACKERS = (
 SOURCE_TAGS = frozenset({"site", "hidden", "blocked"})
 
 
+class MissingPasskey(ValueError):
+    """Отложить операции с трекерами до получения ключа."""
+
+
 def tracker_urls(passkey: str) -> list[str]:
-    if not passkey.strip():
-        raise ValueError("Для трекеров админки требуется passkey AniLiberty")
+    if not passkey or not passkey.strip():
+        raise MissingPasskey("Для трекеров админки требуется passkey AniLiberty")
     return [url + "?" + urlencode({"pk": passkey.strip()}) if "tr.libria.fun:" in url else url
             for url in BACKOFFICE_TRACKERS]
 

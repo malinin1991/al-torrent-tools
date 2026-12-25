@@ -52,7 +52,7 @@ from app.services.torrent_files_meta import (
     resolve_full_path,
     resolve_media_root,
 )
-from app.services.runtime_settings import get_setting_value
+from app.services.runtime_settings import get_setting_value, resolve_anilibria_settings
 
 logger = logging.getLogger(__name__)
 
@@ -163,6 +163,10 @@ class FileTrackerService:
         now = utcnow()
         media_root = resolve_media_root()
         for row in rows:
+            owner = self._job_id or 0
+            if not active and getattr(row, "checking_job_id", None) not in (None, owner):
+                continue
+            row.checking_job_id = owner if active else None
             wanted = active or checking_flag_from_sources(
                 getattr(row, "full_path", None),
                 qb_progress=progress.get(row.file_index) if progress else None,
@@ -233,6 +237,32 @@ class FileTrackerService:
         return result
 
     def track_torrent(
+        self,
+        *,
+        info_hash: str,
+        torrent_id: int,
+        release_id: int,
+        torrent_bytes: bytes | None = None,
+        hash_selected_only: bool = True,
+        notify: bool = True,
+    ) -> TrackTorrentResult:
+        """Upsert состава, хеш выбранных файлов, запись событий изменений."""
+        try:
+            return self._track_torrent(
+                info_hash=info_hash, torrent_id=torrent_id, release_id=release_id,
+                torrent_bytes=torrent_bytes, hash_selected_only=hash_selected_only, notify=notify,
+            )
+        except Exception:
+            self._db.rollback()
+            try:
+                from app.services.qb_inventory import recover_hash_checks
+                recover_hash_checks(self._db, finished_job=self._job_id or 0, info_hash=info_hash)
+            except Exception:
+                self._db.rollback()
+                logger.exception("Восстановление проверки %s отложено", info_hash)
+            raise
+
+    def _track_torrent(
         self,
         *,
         info_hash: str,
@@ -805,7 +835,7 @@ class FileTrackerService:
         """
         normalized = (current_hash or "").strip().lower()
         by_torrent = self._prior_archive_same_torrent_id(
-            torrent_id=torrent_id, normalized_current=normalized
+            torrent_id=torrent_id, release_id=release_id, normalized_current=normalized
         )
         if by_torrent is not None:
             return by_torrent
@@ -817,18 +847,30 @@ class FileTrackerService:
             current_paths={normalize_rel_path(p) for p in current_paths if p},
         )
 
+    @staticmethod
+    def _earlier_archives(candidates, normalized_current):
+        # ID архива задаёт порядок локальных версий (как в relocation_prior).
+        # До первого сохранения текущего архива доступны только прежние строки.
+        current = next((a for a in candidates if (getattr(a, "info_hash", "") or "").strip().lower() == normalized_current), None)
+        if current is None:
+            return candidates
+        codec, family = FileTrackerService._sticky_rip_identity(current)
+        return [
+            a for a in candidates if a.id < current.id
+            and FileTrackerService._same_sticky_rip_family(
+                current_codec=codec, current_family=family, candidate=a,
+            )
+        ]
+
     def _prior_archive_same_torrent_id(
-        self, *, torrent_id: int, normalized_current: str
+        self, *, torrent_id: int, release_id: int | None, normalized_current: str
     ) -> TorrentArchive | None:
-        candidates = list(
-            self._db.scalars(
-                select(TorrentArchive)
-                .where(TorrentArchive.torrent_id == torrent_id)
-                .order_by(TorrentArchive.id.desc())
-            ).all()
-        )
+        stmt = select(TorrentArchive).where(TorrentArchive.torrent_id == torrent_id)
+        if release_id is not None:
+            stmt = stmt.where(TorrentArchive.release_id == release_id)
+        candidates = self._db.scalars(stmt.order_by(TorrentArchive.id.desc())).all()
         return self._pick_prior_archive_with_files(
-            candidates, normalized_current=normalized_current
+            self._earlier_archives(candidates, normalized_current), normalized_current=normalized_current
         )
 
     @staticmethod
@@ -912,30 +954,23 @@ class FileTrackerService:
                 .order_by(TorrentArchive.id.desc())
             ).all()
         )
-        current_codec: str | None = None
         current_family = ""
         for row in candidates:
             h = getattr(row, "info_hash", None)
             if not isinstance(h, str):
                 continue
             if h.strip().lower() == normalized_current:
-                current_codec, current_family = self._sticky_rip_identity(row)
+                _, current_family = self._sticky_rip_identity(row)
                 break
 
         normalized_by_hash: dict[str, TorrentArchive] = {}
         ordered_hashes: list[str] = []
-        for row in candidates:
+        for row in self._earlier_archives(candidates, normalized_current):
             h = getattr(row, "info_hash", None)
             if not isinstance(h, str):
                 continue
             h = h.strip().lower()
             if not h or h == normalized_current or h in normalized_by_hash:
-                continue
-            if not self._same_sticky_rip_family(
-                current_codec=current_codec,
-                current_family=current_family,
-                candidate=row,
-            ):
                 continue
             normalized_by_hash[h] = row
             ordered_hashes.append(h)
@@ -1914,7 +1949,7 @@ class FileTrackerService:
         path = TorrentArchiveService(self._db).resolve_file_path(archive)
         if not path.exists():
             return None
-        passkey = get_setting_value(self._db, "anilibria_passkey", "")
+        passkey = resolve_anilibria_settings(self._db).passkey
         from app.services.torrent_policy import prepare_archive_bytes
         return prepare_archive_bytes(archive, path.read_bytes(), passkey)
 
@@ -2061,6 +2096,9 @@ def update_api_present_for_release(
         should_present = row.torrent_id in present and (not expected or row.info_hash.lower() == expected)
         if bool(row.api_present) == should_present:
             continue
+        if published is not None:
+            from app.services.qb_retirement import note_publication_change
+            note_publication_change(row, published)
         row.api_present = should_present
         if should_present:
             marked_true += 1
@@ -2070,19 +2108,25 @@ def update_api_present_for_release(
     return {"true": marked_true, "false": marked_false, "total": len(rows)}
 
 
-def mark_missing_api_present_false(db: Session, seen_torrent_ids: set[int], *, preserve_release_ids: set[int] | None = None) -> int:
-    """full_sync: торренты, ни разу не встретившиеся в API за проход → api_present=False."""
-    if not seen_torrent_ids:
+def mark_missing_api_present_false(
+    db: Session, archive_ids: set[int], *, release_id: int | None = None,
+    preserve_release_ids: set[int] | None = None,
+) -> int:
+    """Only the starting snapshot of one release confirmed absent under its lock."""
+    from app.db.models import Release
+
+    if not archive_ids or release_id is None or release_id in (preserve_release_ids or ()):
         return 0
     result = db.execute(
-        update(TorrentArchive)
-        .where(
+        update(TorrentArchive).where(
+            TorrentArchive.release_id == release_id,
+            TorrentArchive.id.in_(archive_ids),
             TorrentArchive.api_present.is_(True),
             TorrentArchive.superseded.is_(False),
-            TorrentArchive.torrent_id.notin_(seen_torrent_ids),
-            TorrentArchive.release_id.notin_(preserve_release_ids or set()),
-        )
-        .values(api_present=False)
+            ~select(Release.release_id).where(
+                Release.release_id == release_id, Release.source == "backoffice",
+            ).exists(),
+        ).values(api_present=False).execution_options(synchronize_session="fetch")
     )
     db.commit()
     return int(result.rowcount or 0)
@@ -2090,7 +2134,7 @@ def mark_missing_api_present_false(db: Session, seen_torrent_ids: set[int], *, p
 
 def apply_checking_flag(row: Any, is_checking: bool) -> bool:
     """Пишет torrent_files.is_checking, не трогает sticky ui_status."""
-    wanted = bool(is_checking)
+    wanted = bool(is_checking) or isinstance(getattr(row, "checking_job_id", None), int)
     current_raw = getattr(row, "is_checking", None)
     if current_raw is not None and bool(current_raw) is wanted:
         return False

@@ -12,7 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.db.models import TorrentFile
 from app.services import encoder_history
 from app.services.releases_view import _info_hashes_with_active_hash_job, resolve_media_file_for_download, torrent_allows_media_download
-from app.services.video_kensetsu import (ENCODE_BATCH_MAX_FILES, VideoKensetsuHttpError,
+from app.services.video_kensetsu import (ENCODE_BATCH_MAX_FILES, InvalidDefaults, VideoKensetsuHttpError,
     audio_downmix_forbidden_for_audio, coerce_preset_available, encode as video_kensetsu_encode,
     encode_timeout_for_paths, find_layer_preset, is_video_kensetsu_enabled,
     list_presets as video_kensetsu_list_presets, normalize_audio_downmix, resolve_video_kensetsu_base_url,
@@ -132,6 +132,8 @@ async def _resolve_encoder_layers(
             raise HTTPException(status_code=400, detail="audio_downmix=stereo недоступен для audio_id copy/none")
     try:
         layers = await video_kensetsu_list_presets(base_url, strict_defaults=True) if use_defaults else await video_kensetsu_list_presets(base_url)
+    except InvalidDefaults:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Video Kensetsu недоступен: {exc}") from exc
     videos = layers.get("videos") if isinstance(layers, dict) else None
@@ -143,26 +145,26 @@ async def _resolve_encoder_layers(
         if (not isinstance(defaults, dict)
                 or any(not isinstance(defaults.get(key), str) or not defaults[key].strip()
                        for key in ("video_id", "audio_id", "audio_downmix"))):
-            raise HTTPException(status_code=502, detail="Kensetsu не передал действующий пресет по умолчанию")
+            raise InvalidDefaults("Kensetsu не передал действующий пресет по умолчанию")
         cleaned_video, cleaned_audio = defaults["video_id"].strip(), defaults["audio_id"].strip()
         audio_downmix = defaults["audio_downmix"]
         try:
             cleaned_downmix = normalize_audio_downmix(audio_downmix, default="none")
         except ValueError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
+            raise InvalidDefaults(str(exc)) from exc
         if audio_downmix_forbidden_for_audio(cleaned_audio, cleaned_downmix):
-            raise HTTPException(status_code=502, detail="audio_downmix=stereo недоступен для audio_id copy/none")
+            raise InvalidDefaults("audio_downmix=stereo недоступен для audio_id copy/none")
+    def invalid_preset(message):
+        return InvalidDefaults(message) if use_defaults else HTTPException(status_code=400, detail=message)
+
     video = find_layer_preset(videos, cleaned_video)
     if video is None:
-        raise HTTPException(status_code=400, detail=f"Неизвестный video_id: {cleaned_video}")
+        raise invalid_preset(f"Неизвестный video_id: {cleaned_video}")
     audio = find_layer_preset(audios, cleaned_audio)
     if audio is None:
-        raise HTTPException(status_code=400, detail=f"Неизвестный audio_id: {cleaned_audio}")
+        raise invalid_preset(f"Неизвестный audio_id: {cleaned_audio}")
     if not coerce_preset_available(audio.get("available"), default=True):
-        raise HTTPException(
-            status_code=400,
-            detail=f"Аудио-пресет недоступен на кодировщике: {cleaned_audio}",
-        )
+        raise invalid_preset(f"Аудио-пресет недоступен на кодировщике: {cleaned_audio}")
     return {
         "video_id": cleaned_video,
         "audio_id": cleaned_audio,

@@ -262,3 +262,67 @@ def test_full_sync_stop_never_enters_nova_discovery_or_global_sweep(db, make_run
     assert all(row.api_present for row in db.scalars(select(TorrentArchive)))
     run.sweep.assert_not_called()
     assert db.get(Job, 1).result_json["issue_count"] == 0
+
+
+def test_full_sync_does_not_overwrite_newer_publications(db, make_run):
+    run = make_run()
+    original_index = run.client.backoffice.list_resources.side_effect
+    original_card = run.client.public.get_release.side_effect
+
+    async def concurrent_sync(*args, **kwargs):
+        with Session(db.get_bind()) as second:
+            for rid in (1, 4, 99):
+                second.add(TorrentArchive(release_id=rid, torrent_id=900 + rid, info_hash="f" * 40,
+                                          file_path="fresh.torrent", api_present=True))
+            second.commit()
+        return await original_index(*args, **kwargs)
+
+    async def returned(rid, **kwargs):
+        return _release(2) if rid == 2 else await original_card(rid, **kwargs)
+
+    run.client.public.get_release.side_effect = returned
+    run.client.backoffice.list_resources.side_effect = concurrent_sync
+    asyncio.run(full_sync.run_full_sync(db, 1, {}))
+    current = set(db.scalars(select(TorrentArchive.torrent_id).where(TorrentArchive.api_present)))
+    assert {11, 22, 901, 904, 999} <= current
+    assert 44 not in current
+    assert db.get(Release, 2).source == "site"
+
+
+def test_public_sweep_preserves_offsite_when_nova_disabled(db, make_run, monkeypatch):
+    run = make_run()
+    public = run.client.public
+    monkeypatch.setattr(full_sync, "build_anilibria_client", lambda _: public)
+    public._backoffice_watched = None
+    original = public.get_release.side_effect
+
+    async def get_release(rid):
+        return {**await original(rid), "_source": "site"}
+
+    public.get_release.side_effect = get_release
+    asyncio.run(full_sync.run_full_sync(db, 1, {}))
+    assert db.get(Release, 2).source == "backoffice"
+    assert db.scalar(select(TorrentArchive.api_present).where(TorrentArchive.release_id == 2))
+    assert not db.scalar(select(TorrentArchive.api_present).where(TorrentArchive.release_id == 4))
+
+
+@pytest.mark.parametrize("field", ["anime_name", "torrent_description", "torrent_type", "category", "file_size"])
+def test_archive_sse_metadata_only_changes_on_committed_edit(db, field):
+    from app.services.ui_events import channel_token
+
+    archive = db.scalar(select(TorrentArchive).where(TorrentArchive.release_id == 1))
+    before = channel_token(db, "archive")
+    value = 123 if field == "file_size" else "updated"
+    setattr(archive, field, value)
+    db.flush()
+    db.rollback()
+    assert channel_token(db, "archive") == before
+    getattr(archive, field)
+    setattr(archive, field, value)
+    db.commit()
+    after = channel_token(db, "archive")
+    assert before != after
+    setattr(archive, field, getattr(archive, field))
+    archive.quality_json = {"qb_managed_genres": ["Драма"]}
+    db.commit()
+    assert channel_token(db, "archive") == after

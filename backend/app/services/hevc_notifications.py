@@ -79,11 +79,13 @@ def sync_overdue_notifications(db: Session, *, now: datetime | None = None) -> i
             created = created.astimezone(timezone.utc).replace(tzinfo=None)
         rid = int(archive.release_id)
         first_added[rid] = min(first_added.get(rid, created), created)
+    baseline_ids = {row.id for row in archives if row.notification_baseline}
     missing_release_ids = sorted(
         {
             item.release_id
             for item in unpaired
             if item.status == "missing"
+            and item.archive_id not in baseline_ids
             and item.age_hours is not None
             and item.age_hours >= HEVC_SLA_HOURS
             and first_added.get(item.release_id, datetime.min)
@@ -283,16 +285,24 @@ def prepare_overdue_files(
 ) -> Literal["ready", "waiting", "obsolete"]:
     """Лимит ожидания относится только к первой отправке. Правка ждёт результата."""
     payload = dict(message.payload_json)
-    pending = payload["pending_file_check"]
+    pending = payload.get("pending_file_check")
+    pair = payload.get("edit_pair") if editing else None
+    if pair is None and pending:
+        pair = pending["pair"]
+    if not pair:
+        return "obsolete"
     deadline = message.created_at + OVERDUE_FILE_WAIT
     waiting = False
     try:
         # Ошибка чтения одной карточки не должна останавливать очередь профиля.
         with db.begin_nested():
             row = query_release_detail(db, payload["release_id"], avc_info_hash=payload["info_hash"])
-            if row is None or _overdue_pair(row) != pending["pair"]:
+            if row is None or not row.items or _overdue_pair(row) != pair:
                 if editing:
                     return "obsolete"
+            elif not pending:
+                # A retry checks the pair but keeps the original text and clock.
+                return "ready"
             elif row.changes_checking:
                 waiting = True
             else:
@@ -308,6 +318,8 @@ def prepare_overdue_files(
         message.next_attempt_at = recheck if editing else min(recheck, deadline)
         return "waiting"
     # При повторе запроса Telegram отправляем тот же готовый снимок.
+    if editing:
+        payload["edit_pair"] = pair
     del payload["pending_file_check"]
     message.payload_json = payload
     return "ready"

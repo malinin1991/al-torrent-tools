@@ -13,6 +13,8 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     false,
+    event,
+    inspect,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -49,6 +51,9 @@ class Job(Base):
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     result_json: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     result_updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # Only for dispatched jobs still waiting in this process's bounded pool.
+    dispatch_token: Mapped[str | None] = mapped_column(String(32))
+    dispatch_until: Mapped[datetime | None] = mapped_column(DateTime)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     logs: Mapped[list["JobLog"]] = relationship(back_populates="job", cascade="all, delete-orphan")
 
@@ -345,9 +350,22 @@ class TorrentArchive(Base):
     backoffice_trackers: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
     # Исходное состояние первого импорта, не повод для уведомлений HEVC.
     notification_baseline: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
+    metadata_revision: Mapped[int | None] = mapped_column(Integer)
+    qb_retirement: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     # Дата загрузки версии на AniLibria (max API created_at/updated_at); SLA overdue.
     api_created_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+@event.listens_for(TorrentArchive, "before_update")
+def _archive_metadata_changed(mapper, connection, target):
+    """Сигнал страницы архива изменяется только вместе с отображаемыми полями."""
+    attrs = inspect(target).attrs
+    fields = ("anime_name", "release_alias", "category", "torrent_type", "torrent_description",
+              "description", "file_size", "torrent_id", "release_id", "info_hash",
+              "api_present", "superseded", "qb_retirement")
+    if any(attrs[name].history.has_changes() for name in fields):
+        target.metadata_revision = (target.metadata_revision or 0) + 1
 
 
 class BackofficeTorrentCache(Base):
@@ -367,7 +385,6 @@ class TorrentFile(Base):
     """Ожидаемый состав файлов из .torrent + приоритеты qB master."""
 
     __tablename__ = "torrent_files"
-    __table_args__ = (UniqueConstraint("info_hash", "relative_path", name="uq_torrent_files_hash_path"),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     torrent_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
     info_hash: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
@@ -381,6 +398,11 @@ class TorrentFile(Base):
     ui_status: Mapped[str] = mapped_column(String(16), nullable=False, default="ok", index=True)
     # Временный overlay «проверка» (.!qB / progress<1 на master / hash_torrent). Не писать в ui_status.
     is_checking: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    checking_job_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    __table_args__ = (
+        UniqueConstraint("info_hash", "relative_path", name="uq_torrent_files_hash_path"),
+        Index("ix_torrent_files_checking_job", checking_job_id, postgresql_where=checking_job_id.is_not(None)),
+    )
     # Complete media на диске (inventory / settle). Не sticky ui_status.
     media_present: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
@@ -575,6 +597,9 @@ class EncoderAutoItem(Base):
     submission_id: Mapped[int | None] = mapped_column(Integer, index=True)
     receipt_item_id: Mapped[int | None] = mapped_column(Integer)
     attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime)
+    retry_after: Mapped[datetime | None] = mapped_column(DateTime)
+    absent_torrent_id: Mapped[int | None] = mapped_column(Integer)
     claim_token: Mapped[str | None] = mapped_column(String(64))
     lease_until: Mapped[datetime | None] = mapped_column(DateTime)
     next_attempt_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)

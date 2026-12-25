@@ -161,7 +161,8 @@ def claim_next_outbox(db: Session, *, bot_key: str, now: datetime | None = None)
         payload = row.payload_json
         if (bot_key == "hevc" and isinstance(payload, dict)
                 and payload.get("kind") in ("hevc_overdue", HEVC_OVERDUE_EDIT)
-                and "pending_file_check" in payload):
+                and ("pending_file_check" in payload or
+                     (payload["kind"] == HEVC_OVERDUE_EDIT and "release_id" in payload))):
             from app.services.hevc_notifications import prepare_overdue_files
             result = prepare_overdue_files(
                 db, row, now=current, editing=payload["kind"] == HEVC_OVERDUE_EDIT,
@@ -226,7 +227,8 @@ def _enqueue_overdue_edit(db: Session, row: Any, message_id: int, now: datetime)
         return
     from app.services.hevc_notifications import OVERDUE_FILE_RECHECK
 
-    edit = dict(payload, kind=HEVC_OVERDUE_EDIT, edit_message_id=message_id)
+    edit = dict(payload, kind=HEVC_OVERDUE_EDIT, edit_message_id=message_id,
+                edit_pair=payload["pending_file_check"]["pair"])
     # No sendable text until the original AVC is verified.
     edit.pop("text", None)
     db.add(TelegramOutbox(

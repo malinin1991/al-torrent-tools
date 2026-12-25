@@ -9,6 +9,10 @@ from sqlalchemy.orm import Session
 
 from app.db.models import JobLog, TorrentPipeline
 from app.providers.anilibria.client import AniLibriaClient
+from app.providers.anilibria.sources import SourceCheckDeferred
+from app.services.torrent_policy import MissingPasskey
+from app.services.release_source import DeliveryPolicy
+from app.services.delivery_source import torrent_still_in_api
 from app.services.anilibria_auth import ensure_passkey_stored
 from app.services.job_runner import JobStopRequested, is_stop_requested
 from app.services.pipeline import TorrentPipelineService
@@ -111,12 +115,17 @@ async def retry_waiting_master_pipelines(db: Session, *, job_id: int | None = No
     if passkey:
         al_client.passkey = passkey
 
+    versions = {}
     # Recovery: failed из‑за connection → если уже на master, вернуть в master_added;
     # если нет — повторить add (как waiting_master).
     for pipeline in failed_recoverable:
         _check_stop(db, job_id)
         stats["checked"] += 1
         try:
+            if not await torrent_still_in_api(al_client, pipeline, db=db, cache=versions):
+                pipeline_service.mark_cancelled(pipeline, "Версия отсутствует в AniLibria API")
+                stats["cancelled"] += 1
+                continue
             recovered = await _recover_failed_pipeline(
                 pipeline_service,
                 al_client,
@@ -128,7 +137,7 @@ async def retry_waiting_master_pipelines(db: Session, *, job_id: int | None = No
                 stats["still_waiting"] += 1
         except JobStopRequested:
             raise
-        except (ReleaseBusy, RetirementPending) as exc:
+        except (ReleaseBusy, RetirementPending, SourceCheckDeferred, MissingPasskey) as exc:
             pipeline_service._add_log(str(exc), "warning")
             stats["still_waiting"] += 1
         except Exception as exc:
@@ -146,7 +155,7 @@ async def retry_waiting_master_pipelines(db: Session, *, job_id: int | None = No
         _check_stop(db, job_id)
         stats["checked"] += 1
         try:
-            exists = await torrent_still_in_api(al_client, pipeline)
+            exists = await torrent_still_in_api(al_client, pipeline, db=db, cache=versions)
             if not exists:
                 pipeline_service.mark_cancelled(
                     pipeline,
@@ -159,7 +168,7 @@ async def retry_waiting_master_pipelines(db: Session, *, job_id: int | None = No
             stats["submitted" if submitted else "cancelled"] += 1
         except JobStopRequested:
             raise
-        except (ReleaseBusy, RetirementPending) as exc:
+        except (ReleaseBusy, RetirementPending, SourceCheckDeferred, MissingPasskey) as exc:
             pipeline_service._add_log(str(exc), "warning")
             stats["still_waiting"] += 1
         except Exception as exc:
@@ -189,7 +198,15 @@ async def _recover_failed_pipeline(
     """True если pipeline выведен из failed (master_added / slave / cancelled)."""
     state = pipeline_service.classify_master_torrent(pipeline)
     if state in {"complete", "in_progress"}:
-        pipeline_service.mark_master_added(pipeline)
+        with release_lock(pipeline_service._db, pipeline.release_id):
+            pipeline_service._db.refresh(pipeline)
+            if pipeline.status != pipeline_service.STATUS_FAILED:
+                return False
+            if pipeline_service._version_retired(pipeline):
+                pipeline_service.mark_cancelled(pipeline, "Версия снята с публикации или заменена")
+                stats["cancelled"] += 1
+                return True
+            pipeline_service.mark_master_added(pipeline)
         stats["recovered"] += 1
         if state == "complete":
             torrent_bytes = pipeline_service.load_torrent_bytes_from_archive(pipeline)
@@ -201,16 +218,6 @@ async def _recover_failed_pipeline(
                 stats["still_waiting"] += 1
             elif updated.status in pipeline_service._SLAVE_REACHED:
                 stats["submitted"] += 1
-        return True
-
-    # Нет на master — повторить add, если торрент ещё есть в API.
-    exists = await torrent_still_in_api(al_client, pipeline)
-    if not exists:
-        pipeline_service.mark_cancelled(
-            pipeline,
-            "Торрент отсутствует в AniLibria API (по hash) — pipeline cancelled",
-        )
-        stats["cancelled"] += 1
         return True
 
     if await _add_pipeline_to_master(pipeline_service, al_client, qb, pipeline):
@@ -239,24 +246,18 @@ async def _add_pipeline_to_master(
         if not pipeline_service.delivery_allowed(pipeline, torrent_bytes):
             return False
         rename, comment, category, tags = pipeline_service._resolve_qb_meta(pipeline)
-        from app.services.torrent_policy import SOURCE_TAGS, reconcile_source_tags, reconcile_trackers
-        source_tags = [tag for tag in tags if tag in SOURCE_TAGS]
-        extra = {"managed_tags": tags} if source_tags else {}
+        policy = DeliveryPolicy.for_pipeline(pipeline_service._db, pipeline, tags)
         try:
             qb_add_torrent(
                 qb,
-                torrent_bytes,
+                policy.prepare(torrent_bytes, al_client.passkey),
                 rename=rename,
                 comment=comment,
                 category=category,
                 tags=tags,
-                **extra,
+                managed_tags=policy.managed,
             )
-            if source_tags:
-                reconcile_source_tags(qb, pipeline.info_hash, source_tags)
-                from app.services.release_source import release_is_offsite
-                if release_is_offsite(pipeline_service._db, pipeline.release_id):
-                    reconcile_trackers(qb, pipeline.info_hash, al_client.passkey)
+            policy.reconcile(qb, pipeline.info_hash, al_client.passkey)
         except Exception as add_exc:
             if should_wait_for_qb(add_exc):
                 pipeline_service.mark_waiting_master(
@@ -266,15 +267,3 @@ async def _add_pipeline_to_master(
 
         pipeline_service.mark_master_added(pipeline)
         return True
-
-
-async def torrent_still_in_api(client: AniLibriaClient, pipeline: TorrentPipeline) -> bool:
-    """Проверка существования торрента в API: сначала по hash, затем по torrent_id."""
-    from app.providers.anilibria.sources import ReleaseSourceClient
-    if isinstance(client, ReleaseSourceClient):
-        return await client.pipeline_torrent_exists(pipeline)
-    if await client.torrent_exists(pipeline.info_hash):
-        return True
-    if pipeline.torrent_id:
-        return await client.torrent_exists(pipeline.torrent_id)
-    return False

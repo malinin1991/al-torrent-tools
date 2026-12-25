@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import delete, select
@@ -32,6 +33,7 @@ class ReleaseMetaView:
     is_blocked_by_geo: bool | None = None
     is_blocked_by_copyrights: bool | None = None
     source: str | None = None
+    source_checked_at: datetime | None = None
     is_hidden: bool = False
     is_abandoned: bool = False
 
@@ -162,6 +164,7 @@ def load_release_meta_by_ids(
             is_blocked_by_geo=row.is_blocked_by_geo,
             is_blocked_by_copyrights=row.is_blocked_by_copyrights,
             source=row.source,
+            source_checked_at=row.source_checked_at,
             is_hidden=bool(row.is_hidden),
             is_abandoned=bool(row.is_abandoned),
         )

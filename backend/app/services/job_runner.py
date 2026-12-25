@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import threading
+import uuid
 import zlib
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -9,7 +10,7 @@ from datetime import datetime, timedelta
 from app.utils.datetime_fmt import utcnow
 from typing import Any
 
-from sqlalchemy import case, func, select, text, update
+from sqlalchemy import case, func, or_, select, text, update
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
 
@@ -52,6 +53,67 @@ _background_tasks: set[asyncio.Task[Any]] = set()
 _job_executor = ThreadPoolExecutor(thread_name_prefix="altt-job")
 _active_job_ids: set[int] = set()
 _active_lock = threading.Lock()
+
+
+# Only queued work has a lease. A running job keeps the existing PostgreSQL
+# advisory lock. No pool connection or parent event loop is pinned by a queue.
+_DISPATCH_LEASE = timedelta(seconds=120)
+_dispatch_lock = threading.Lock()
+_queued_tokens: set[str] = set()
+_heartbeat_thread: threading.Thread | None = None
+
+
+def _reserve_dispatch(job_id: int) -> str | None:
+    token = uuid.uuid4().hex
+    now = utcnow()
+    with SessionLocal() as db:
+        claimed = db.scalar(
+            update(Job).where(
+                Job.id == job_id, Job.status == STATUS_PENDING,
+                or_(Job.dispatch_until.is_(None), Job.dispatch_until <= now),
+            ).values(dispatch_token=token, dispatch_until=now + _DISPATCH_LEASE)
+            .returning(Job.id)
+        )
+        db.commit()
+    return token if claimed is not None else None
+
+
+def _renew_dispatches(tokens: tuple[str, ...]) -> None:
+    with SessionLocal() as db:
+        db.execute(update(Job).where(
+            Job.status == STATUS_PENDING, Job.dispatch_token.in_(tokens),
+        ).values(dispatch_until=utcnow() + _DISPATCH_LEASE))
+        db.commit()
+
+
+def _dispatch_heartbeat() -> None:
+    global _heartbeat_thread
+    while True:
+        threading.Event().wait(30)
+        with _dispatch_lock:
+            if not _queued_tokens:
+                _heartbeat_thread = None
+                return
+            tokens = tuple(_queued_tokens)
+        try:
+            _renew_dispatches(tokens)
+        except Exception:
+            logger.exception("Не удалось продлить ожидание заданий в пуле")
+
+
+def _watch_dispatch(token: str) -> None:
+    global _heartbeat_thread
+    with _dispatch_lock:
+        _queued_tokens.add(token)
+        if _heartbeat_thread is None:
+            _heartbeat_thread = threading.Thread(target=_dispatch_heartbeat, daemon=True, name="altt-dispatch")
+            _heartbeat_thread.start()
+
+
+def _forget_dispatch(token: str | None) -> None:
+    if token:
+        with _dispatch_lock:
+            _queued_tokens.discard(token)
 
 
 class JobAlreadyRunningError(Exception):
@@ -111,16 +173,20 @@ def latest_hash_jobs(
 
 
 def _cancel_active_jobs(
-    db: Session, *, reason: str, now: datetime, job_ids: list[int] | None = None
+    db: Session, *, reason: str, now: datetime, job_ids: list[int] | None = None,
+    reclaim: bool = False,
 ) -> list[int]:
     """CAS отмены: устаревшая identity map не может затереть terminal-результат."""
     stmt = update(Job).where(Job.status.in_(_STALE_STATUSES))
     if job_ids is not None:
         stmt = stmt.where(Job.id.in_(job_ids))
+    if reclaim:
+        # Recheck the lease in SQL, including registrations after candidate selection.
+        stmt = stmt.where(or_(Job.status != STATUS_PENDING, Job.dispatch_until.is_(None), Job.dispatch_until <= now))
     changed = sorted(
         db.scalars(
             stmt.values(
-                status=STATUS_CANCELLED,
+                status=STATUS_CANCELLED, dispatch_token=None, dispatch_until=None,
                 error=reason,
                 finished_at=func.coalesce(Job.finished_at, now),
             )
@@ -289,7 +355,7 @@ def reclaim_orphan_jobs(
                 continue
             if job.status == STATUS_PENDING and (job.created_at or now) > pending_threshold:
                 continue
-            cancelled_ids.extend(_cancel_active_jobs(db, reason=reason, now=now, job_ids=[job_id]))
+            cancelled_ids.extend(_cancel_active_jobs(db, reason=reason, now=now, job_ids=[job_id], reclaim=True))
         except Exception:
             db.rollback()
             raise
@@ -328,7 +394,7 @@ def reclaim_stale_jobs(
             anchor = _job_last_activity_at(db, job)
             if anchor is None or anchor > threshold:
                 continue
-            cancelled_ids.extend(_cancel_active_jobs(db, reason=msg, now=now, job_ids=[job_id]))
+            cancelled_ids.extend(_cancel_active_jobs(db, reason=msg, now=now, job_ids=[job_id], reclaim=True))
         except Exception:
             db.rollback()
             raise
@@ -427,7 +493,7 @@ class JobRunner:
         db.add(JobLog(job_id=job_id, level=level, message=message))
         db.commit()
 
-    async def run_job(self, db: Session, job_id: int) -> Job:
+    async def run_job(self, db: Session, job_id: int, *, dispatch_token: str | None = None) -> Job:
         job = db.get(Job, job_id)
         if job is None:
             raise ValueError(f"Джоб {job_id} не найден")
@@ -439,13 +505,19 @@ class JobRunner:
         owns_active_slot = False
         try:
             lock_conn = _hold_run_lock(job_id)
-            if lock_conn is None:
+            while lock_conn is None:
                 db.refresh(job)
-                return job
+                if not dispatch_token or job.status != STATUS_PENDING or job.dispatch_token != dispatch_token:
+                    return job
+                # A reclaimer can briefly hold the lock of a live pending job.
+                db.rollback()
+                await asyncio.sleep(0.1)
+                lock_conn = _hold_run_lock(job_id)
             claimed = db.scalar(
                 update(Job)
-                .where(Job.id == job_id, Job.status == STATUS_PENDING)
-                .values(status=STATUS_RUNNING, started_at=utcnow(), error=None, finished_at=None)
+                .where(Job.id == job_id, Job.status == STATUS_PENDING, Job.dispatch_token == dispatch_token)
+                .values(status=STATUS_RUNNING, started_at=utcnow(), error=None, finished_at=None,
+                        dispatch_token=None, dispatch_until=None)
                 .returning(Job.id)
                 .execution_options(synchronize_session=False)
             )
@@ -459,6 +531,7 @@ class JobRunner:
                 _active_job_ids.add(job_id)
                 owns_active_slot = True
             db.commit()
+            _forget_dispatch(dispatch_token)
 
             final_status = STATUS_SUCCESS
             final_error: str | None = None
@@ -504,21 +577,33 @@ class JobRunner:
     def schedule_job(self, job_id: int) -> asyncio.Task[Any]:
         """Запустить джоб в фоне в отдельном потоке (sync qB не блокирует UI)."""
 
+        loop = asyncio.get_running_loop()
+        token = _reserve_dispatch(job_id)
+
         def _thread_main() -> None:
-            with SessionLocal() as db:
-                try:
-                    asyncio.run(self.run_job(db, job_id))
-                except Exception:
-                    logger.exception("Фоновый джоб id=%s завершился с ошибкой", job_id)
+            try:
+                with SessionLocal() as db:
+                    asyncio.run(self.run_job(db, job_id, dispatch_token=token))
+            except Exception:
+                logger.exception("Фоновый джоб id=%s завершился с ошибкой", job_id)
+            finally:
+                _forget_dispatch(token)
 
         # Submit до первого await: закрытие временного loop родительского
         # джоба не должно потерять вложенные hash jobs, оставив их pending.
-        future = asyncio.get_running_loop().run_in_executor(_job_executor, copy_context().run, _thread_main)
+        future = None
+        if token:
+            _watch_dispatch(token)
+            try:
+                future = loop.run_in_executor(_job_executor, copy_context().run, _thread_main)
+            except BaseException:
+                _forget_dispatch(token)
+                raise
 
         async def _runner() -> None:
-            # Отмена wrapper не отменяет ещё ожидающую в executor работу.
-            # Сам джоб останавливается кооперативно через статус в БД.
-            await asyncio.shield(future)
+            if future is not None:
+                # Отмена wrapper не отменяет ещё ожидающую в executor работу.
+                await asyncio.shield(future)
 
         task = asyncio.create_task(_runner(), name=f"job-{job_id}")
         _background_tasks.add(task)

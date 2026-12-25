@@ -9,13 +9,18 @@ import pytest
 from app.services import job_runner as job_runner_module
 from app.services.job_runner import JobRunner
 
+@pytest.fixture(autouse=True)
+def mock_dispatch_registration(monkeypatch):
+    monkeypatch.setattr(job_runner_module, "_reserve_dispatch", lambda job_id: f"test-{job_id}")
+
+
 
 def test_schedule_job_starts_and_completes_background_task() -> None:
     runner = JobRunner()
     called: list[int] = []
     request_context = ContextVar("test_request_context", default="missing")
 
-    async def fake_run(db: object, job_id: int) -> object:
+    async def fake_run(db: object, job_id: int, *, dispatch_token: str) -> object:
         assert request_context.get() == "request"
         called.append(job_id)
         return None
@@ -58,7 +63,7 @@ def test_dispatched_jobs_survive_wrapper_cancellation_and_nested_loop_shutdown(m
         def __exit__(self, *args):
             pass
 
-    async def run(db, job_id):
+    async def run(db, job_id, *, dispatch_token):
         called.append(job_id)
         if nested and job_id == 1:
             # Pipeline handlers schedule hash jobs from their private loop.
@@ -99,7 +104,7 @@ def test_parent_finishes_while_nested_hash_is_still_running(monkeypatch):
         def __exit__(self, *args):
             pass
 
-    async def run(db, job_id):
+    async def run(db, job_id, *, dispatch_token):
         if job_id == 1:
             runner.schedule_job(2)
             return
@@ -141,7 +146,7 @@ def test_running_job_can_await_a_nested_job(monkeypatch):
         def __exit__(self, *args):
             pass
 
-    async def run(db, job_id):
+    async def run(db, job_id, *, dispatch_token):
         called.append(job_id)
         if job_id == 1:
             await runner.schedule_job(2)

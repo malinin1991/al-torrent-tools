@@ -10,6 +10,11 @@ import worker
 from app.services import job_runner as runner_module
 from app.services.job_runner import JobAlreadyRunningError, JobRunner
 
+@pytest.fixture(autouse=True)
+def mock_dispatch_registration(monkeypatch):
+    monkeypatch.setattr(runner_module, "_reserve_dispatch", lambda job_id: f"test-{job_id}")
+
+
 
 @pytest.mark.parametrize("callback,job_type,params", [
     (lambda: worker._run_by_type("ongoing"), "ongoing", {}),
@@ -40,7 +45,7 @@ def test_blocking_scheduled_handler_keeps_scheduler_responsive(monkeypatch, call
         creation_sessions.append(db)
         return SimpleNamespace(id=17)
 
-    async def run(db, job_id):
+    async def run(db, job_id, *, dispatch_token):
         execution_threads.append(threading.get_ident())
         assert job_id == 17 and db.thread == threading.get_ident()
         assert db is not creation_sessions[0] and creation_sessions[0].closed
@@ -110,7 +115,7 @@ def test_blocking_pipeline_poll_owns_session_in_thread_and_dispatches_nested_has
         def __exit__(self, *args):
             pass
 
-    async def run_hash(db, job_id):
+    async def run_hash(db, job_id, *, dispatch_token):
         assert db.thread == threading.get_ident()
         hashed.append(job_id)
         time.sleep(0.02)

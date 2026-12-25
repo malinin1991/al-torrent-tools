@@ -7,7 +7,9 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.db.models import JobLog
-from app.jobs.waiting_master_retry import torrent_still_in_api
+from app.providers.anilibria.sources import SourceCheckDeferred
+from app.services.torrent_policy import MissingPasskey
+from app.services.delivery_source import torrent_still_in_api
 from app.services.anilibria_auth import ensure_passkey_stored
 from app.services.job_runner import JobStopRequested, STATUS_PARTIAL, is_stop_requested, latest_hash_jobs
 from app.services.pipeline import TorrentPipelineService
@@ -108,11 +110,12 @@ async def retry_waiting_slave_pipelines(db: Session, *, job_id: int | None = Non
     if passkey:
         al_client.passkey = passkey
 
+    versions = {}
     for pipeline in candidates:
         _check_stop(db, job_id)
         stats["checked"] += 1
         try:
-            if not await torrent_still_in_api(al_client, pipeline):
+            if not await torrent_still_in_api(al_client, pipeline, db=db, cache=versions):
                 pipeline_service.mark_cancelled(
                     pipeline,
                     "Торрент отсутствует в AniLibria API (по hash) — pipeline cancelled",
@@ -121,6 +124,10 @@ async def retry_waiting_slave_pipelines(db: Session, *, job_id: int | None = Non
                 continue
 
             master_state = pipeline_service.classify_master_torrent(pipeline)
+            if master_state == "in_progress":
+                pipeline_service.mark_waiting_slave(pipeline, "Master занят загрузкой или проверкой")
+                stats["still_waiting"] += 1
+                continue
             if master_state == "missing":
                 pipeline_service.mark_cancelled(
                     pipeline,
@@ -151,6 +158,9 @@ async def retry_waiting_slave_pipelines(db: Session, *, job_id: int | None = Non
                 pipeline_service.mark_failed(
                     pipeline, f"waiting_slave retry: неожиданный status={updated.status}"
                 )
+        except (SourceCheckDeferred, MissingPasskey) as exc:
+            pipeline_service._add_log(str(exc), "warning")
+            stats["still_waiting"] += 1
         except JobStopRequested:
             raise
         except Exception as exc:

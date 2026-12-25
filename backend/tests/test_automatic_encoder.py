@@ -201,7 +201,7 @@ def test_missing_or_invalid_defaults_do_not_invent_a_preset(env, monkeypatch, de
     asyncio.run(auto.tick(factory))
     with factory() as db:
         assert db.scalar(select(EncoderAutoItem)).state == "waiting"
-        assert db.scalar(select(EncoderAutoItem)).block_reason == "server"
+        assert db.scalar(select(EncoderAutoItem)).block_reason == "defaults"
         assert db.scalar(select(EncoderSubmission)) is None
 
 
@@ -219,7 +219,7 @@ def test_unavailable_default_audio_does_not_send(env, monkeypatch):
     monkeypatch.setattr(sender, "video_kensetsu_encode", forbidden)
     asyncio.run(auto.tick(factory))
     with factory() as db:
-        assert db.scalar(select(EncoderAutoItem)).block_reason == "server"
+        assert db.scalar(select(EncoderAutoItem)).block_reason == "defaults"
         assert db.scalar(select(EncoderSubmission)) is None
 
 
@@ -598,3 +598,122 @@ def test_shared_cooldown_updates_reuse_pending_setting(env):
         upsert_setting(db,"encoder_auto_server_retry_at","")
         db.commit()
         assert db.get(Setting,"encoder_auto_server_retry_at").value==""
+
+
+def test_invalid_defaults_do_not_starve_custom_preset_and_retry_is_separate(env, monkeypatch):
+    factory, root = env
+    now = utcnow() + timedelta(seconds=1)
+    monkeypatch.setattr(auto, "utcnow", lambda: now)
+    with factory() as db:
+        automatic_policy(db)
+        source(db, root)
+        upsert_tracked_release(db, release_id=43, release_alias="custom", commit=True)
+        policy = db.get(ReleaseEncoderPolicy, 43)
+        policy.video_id, policy.audio_id = "hevc", "opus"
+        policy.presets_json = {"video": LAYERS["videos"][0], "audio": LAYERS["audios"][0]}
+        policy.revision = 1
+        db.commit()
+        source(db, root, release_id=43, path="Other/ep2.mkv", content=b"other")
+
+    posts = []
+    defaults = {}
+
+    async def presets(*args, **kwargs):
+        return {**LAYERS, "defaults": defaults}
+
+    async def encode(*args, **kwargs):
+        path = kwargs["paths"][0]
+        posts.append(path)
+        return {"status_code": 200, "body": {"job": {"id": uuid4().hex, "input_path": path}}}
+
+    monkeypatch.setattr(sender, "video_kensetsu_list_presets", presets)
+    monkeypatch.setattr(sender, "video_kensetsu_encode", encode)
+    for i in range(5):
+        now += timedelta(seconds=32)
+        asyncio.run(auto.tick(factory))
+        with factory() as db:
+            first, second = db.scalars(select(EncoderAutoItem).order_by(EncoderAutoItem.id)).all()
+            assert first.block_reason == ("ready" if i == 1 else "defaults")
+            assert first.submission_id is None
+            if i == 1:
+                assert second.state == "accepted"
+            if i == 2:
+                retry_at = first.retry_after
+                assert retry_at > first.next_attempt_at
+            if i == 3:
+                assert first.retry_after == retry_at and first.attempts == 2
+    assert len(posts) == 1 and posts[0].endswith("ep2.mkv")
+    defaults.update(video_id="hevc", audio_id="copy", audio_downmix="none")
+    now += timedelta(minutes=3)
+    asyncio.run(auto.tick(factory))
+    asyncio.run(auto.tick(factory))
+    assert len(posts) == 2 and posts[1].endswith("ep01.mkv")
+
+
+def test_defaults_transport_failure_keeps_server_cooldown(env, monkeypatch):
+    factory, root = env
+    with factory() as db:
+        automatic_policy(db)
+        source(db, root)
+
+    async def offline(*args, **kwargs):
+        raise httpx.ConnectError("offline")
+
+    monkeypatch.setattr(sender, "video_kensetsu_list_presets", offline)
+    asyncio.run(auto.tick(factory))
+    with factory() as db:
+        assert db.scalar(select(EncoderAutoItem)).block_reason == "server"
+        assert auto._cooldown(db, auto.SERVER_RETRY, utcnow())
+        assert not auto._cooldown(db, auto.DEFAULTS_RETRY, utcnow())
+        assert db.scalar(select(EncoderSubmission)) is None
+
+
+@pytest.mark.parametrize("guard", ["same", "other_generation", "receipt", "other_id", "superseded"])
+def test_return_reconsiders_only_unsent_same_generation_and_exact_version(env, guard):
+    factory, root = env
+    with factory() as db:
+        file, archive = source(db, root)
+        item = db.scalar(select(EncoderAutoItem))
+        archive.api_present = False
+        db.commit()
+        auto.reconcile(db)
+        assert item.state == "cancelled" and item.block_reason == "api_absent"
+        archive.api_present = True
+        item.next_attempt_at = utcnow() - timedelta(seconds=1)
+        if guard == "other_generation":
+            db.get(ReleaseEncoderPolicy, 42).generation += 1
+        elif guard == "receipt":
+            item.submission_id = 123
+        elif guard == "other_id":
+            archive.torrent_id += 1
+        elif guard == "superseded":
+            archive.superseded = True
+        db.commit()
+        auto.reconcile(db)
+        if guard == "same":
+            assert item.state == "ready"
+            assert auto.claim_next(db)[0] == item.id
+        else:
+            assert item.state == "cancelled"
+            assert auto.claim_next(db) is None
+
+
+def test_shared_defaults_delay_grows_across_distinct_candidates(env, monkeypatch):
+    factory, root = env
+    now = utcnow() + timedelta(seconds=1)
+    monkeypatch.setattr(auto, "utcnow", lambda: now)
+    with factory() as db:
+        automatic_policy(db)
+        source(db, root)
+        source(db, root, path="Other/ep2.mkv", content=b"other")
+    asyncio.run(auto.tick(factory))
+    now += timedelta(seconds=32)
+    asyncio.run(auto.tick(factory))
+    with factory() as db:
+        items = db.scalars(select(EncoderAutoItem).order_by(EncoderAutoItem.id)).all()
+        assert [item.attempts for item in items] == [1, 1]
+        assert items[1].retry_after == now + timedelta(seconds=60)
+    now += timedelta(seconds=32)
+    asyncio.run(auto.tick(factory))
+    with factory() as db:
+        assert db.scalar(select(func.sum(EncoderAutoItem.attempts))) == 2

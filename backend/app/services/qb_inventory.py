@@ -12,7 +12,7 @@ import qbittorrentapi
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.db.models import CleanupRule, DiskFileHash, QbClient, TorrentArchive, TorrentFile
+from app.db.models import CleanupRule, DiskFileHash, Job, QbClient, TorrentArchive, TorrentFile
 from app.services.torrent_cleanup import match_cleanup_rule
 from app.services.torrent_files_meta import (
     extract_qb_content_path,
@@ -114,6 +114,55 @@ def refresh_checking_flags_from_master(db: Session, info_hash: str) -> bool | No
     return dirty
 
 
+def recover_hash_checks(db: Session, *, finished_job: int | None = None,
+                        info_hash: str | None = None) -> int:
+    """Снять только наши временные флаги, оставшиеся после rollback или падения."""
+    from app.services.file_tracker import apply_checking_flag, checking_flag_from_sources
+    from app.services.job_runner import STATUS_PENDING, STATUS_RUNNING, STATUS_STOPPING
+
+    stmt = select(TorrentFile.info_hash, TorrentFile.checking_job_id).where(
+        TorrentFile.checking_job_id.is_not(None),
+        TorrentFile.info_hash.in_(select(TorrentArchive.info_hash).where(
+            TorrentArchive.api_present.is_(True), TorrentArchive.superseded.is_(False),
+        )),
+    )
+    if finished_job is not None:
+        stmt = stmt.where(TorrentFile.checking_job_id == finished_job,
+                          TorrentFile.info_hash == (info_hash or "").strip().lower())
+    candidates = db.execute(stmt.distinct()).all()
+    if not candidates:
+        return 0
+    restored = 0
+    for key, owner in candidates:
+        jobs = db.scalars(select(Job).where(
+            Job.status.in_((STATUS_PENDING, STATUS_RUNNING, STATUS_STOPPING)),
+            (Job.id == owner) | (Job.type == "hash_torrent"),
+        ).execution_options(populate_existing=True)).all()
+        if any(j.id != finished_job and (j.id == owner or
+               str((j.params_json or {}).get("info_hash", "")).strip().lower() == key) for j in jobs):
+            continue
+        progress = fetch_master_file_progress(db, key)
+        if not progress:
+            continue
+        # Проверяем владельца ещё раз после сети, уже под блокировкой строк.
+        rows = db.scalars(select(TorrentFile).where(
+            TorrentFile.info_hash == key, TorrentFile.checking_job_id == owner,
+        ).with_for_update().execution_options(populate_existing=True)).all()
+        for row in rows:
+            fraction = progress.get(row.file_index)
+            if row.selected and (fraction is None or not 0 <= fraction <= 1):
+                continue
+            if checking_flag_from_sources(row.full_path, qb_progress=fraction, selected=row.selected):
+                # Сохраняем владельца завершившейся задачи до следующей
+                # проверки, даже если обычная инвентаризация не запускается.
+                continue
+            row.checking_job_id = None
+            apply_checking_flag(row, False)
+            restored += 1
+        db.commit()
+    return restored
+
+
 def load_cleanup_rules(db: Session) -> list[CleanupRule]:
     """Правила для master (и both) — slave-only не влияют на inventory."""
     rows = db.scalars(select(CleanupRule).where(CleanupRule.enabled.is_(True))).all()
@@ -213,22 +262,35 @@ def build_inventory(
         folder_key = str(base if base.is_dir() else base.parent)
         torrent_id, release_id = meta.get(torrent.hash, (0, 0))
 
-        try:
-            qb_files = qb.torrents_files(torrent_hash=torrent.hash) or []
-        except Exception as exc:
-            if log_fn:
-                log_fn(f"torrents_files {torrent.hash[:12]}…: {exc}")
-            # Не в valid_hashes и помечаем failed — prune сохранит старые строки.
+        # При пустом или частичном ответе не публикуем даже разобранные
+        # пути: иначе upsert удалит остаток состава до защитной проверки prune.
+        for attempt in range(2):
+            try:
+                qb_files = list(qb.torrents_files(torrent_hash=torrent.hash) or [])
+                if not qb_files:
+                    raise ValueError("пустой список файлов")
+                paths = []
+                for item in qb_files:
+                    name = extract_qb_file_name(item)
+                    path = resolve_full_path(
+                        save_path, name, content_path=content_path, media_root=media_root,
+                    ) if name else None
+                    if (path is None or not normalize_rel_path(name)
+                            or any(part in {".", ".."} for part in normalize_rel_path(name).split("/"))):
+                        raise ValueError("не удалось определить путь файла")
+                    paths.append((name, str(path.resolve())))
+                break
+            except Exception as exc:
+                if log_fn:
+                    log_fn(f"torrents_files {torrent.hash} (попытка {attempt + 1}/2): {exc}")
+        else:
             result.failed_hashes.add(torrent.hash)
             continue
 
         result.valid_hashes.add(torrent.hash)
         priorities = extract_qb_file_priorities(qb_files)
         progress_by_index = extract_qb_file_progress(qb_files)
-        for qb_file in qb_files:
-            rel_name = extract_qb_file_name(qb_file)
-            if not rel_name:
-                continue
+        for qb_file, (rel_name, full_path) in zip(qb_files, paths, strict=True):
             file_index = getattr(qb_file, "index", None)
             if file_index is None and isinstance(qb_file, dict):
                 file_index = qb_file.get("index", 0)
@@ -247,14 +309,6 @@ def build_inventory(
             if priorities:
                 selected = priorities.get(file_index, 0) > 0
             file_progress = progress_by_index.get(file_index)
-            resolved = resolve_full_path(
-                save_path,
-                rel_name,
-                content_path=content_path,
-                media_root=media_root,
-            )
-            if resolved is None:
-                continue
             result.files.append(
                 InventoryFile(
                     info_hash=torrent.hash,
@@ -264,7 +318,7 @@ def build_inventory(
                     size=size,
                     file_index=file_index,
                     selected=selected,
-                    full_path=str(resolved.resolve()),
+                    full_path=full_path,
                     folder_key=folder_key,
                     progress=file_progress,
                 )

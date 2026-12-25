@@ -288,9 +288,10 @@ def _archive_token(db: Session) -> str:
         select(
             func.count().filter(TorrentArchive.api_present.is_(True)),
             func.count().filter(TorrentArchive.superseded.is_(True)),
+            func.sum(TorrentArchive.metadata_revision),
         )
     ).one()
-    return f"a:{max_arch}|fe:{max_file_ev}|tf:{max_tf_upd}:{max_tf_id}|ap:{flag_counts[0]}|su:{flag_counts[1]}"
+    return f"a:{max_arch}|meta:{flag_counts[2] or 0}|fe:{max_file_ev}|tf:{max_tf_upd}:{max_tf_id}|ap:{flag_counts[0]}|su:{flag_counts[1]}"
 
 
 def _info_token(db: Session) -> str:

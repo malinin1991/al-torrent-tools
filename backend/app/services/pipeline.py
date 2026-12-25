@@ -8,20 +8,22 @@ from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.db.models import ExtraUrl, Job, JobLog, PipelineEvent, QbClient, TorrentArchive, TorrentPipeline
+from app.providers.anilibria.sources import SourceCheckDeferred
+from app.services.torrent_policy import MissingPasskey
+from app.services.release_source import DeliveryPolicy
 from app.services.qb_retirement import RetirementPending, ensure_retired
 from app.services.release_lock import ReleaseBusy, release_lock
 from app.services.qbittorrent import (
     torrent_info_hash,
     MASTER_UI_LABELS,
     SLAVE_UI_LABELS,
-    ensure_announce_passkey,
     is_qb_wait_error_text,
     map_qb_torrent_ui_state,
     qb_add_torrent,
     qb_client_wait_message,
     should_wait_for_qb,
 )
-from app.services.runtime_settings import get_setting_value
+from app.services.runtime_settings import get_setting_value, resolve_anilibria_settings
 from app.services.torrent_archive import TorrentArchiveService
 from app.services.torrent_qb_meta import (
     build_qb_torrent_name_from_archive,
@@ -657,21 +659,27 @@ class TorrentPipelineService:
         *,
         details: dict[str, Any] | None = None,
     ) -> TorrentPipeline:
-        from_status = pipeline.status
-        pipeline.status = self.STATUS_DONE
-        pipeline.slave_completed_at = utcnow()
-        pipeline.error = None
-        self._db.commit()
+        # Webhook мог ждать qB, пока sync отменял версию. Статус и событие
+        # фиксируются одним commit в _record_event, только победителем перехода.
+        try:
+            with release_lock(self._db, pipeline.release_id):
+                changed = self._db.scalar(
+                    update(TorrentPipeline)
+                    .where(TorrentPipeline.id == pipeline.id, TorrentPipeline.status == self.STATUS_SLAVE_ADDED)
+                    .values(status=self.STATUS_DONE, slave_completed_at=utcnow(), error=None)
+                    .returning(TorrentPipeline.id)
+                    .execution_options(synchronize_session=False)
+                )
+                if changed is not None:
+                    self._record_event(
+                        pipeline, event_type="status_change",
+                        message=f"Pipeline {pipeline.id} переведен в status={self.STATUS_DONE}",
+                        from_status=self.STATUS_SLAVE_ADDED, to_status=self.STATUS_DONE,
+                        details=details, log_level="debug",
+                    )
+        except ReleaseBusy:
+            pass  # Повторный webhook или poll увидит результат текущего владельца.
         self._db.refresh(pipeline)
-        self._record_event(
-            pipeline,
-            event_type="status_change",
-            message=f"Pipeline {pipeline.id} переведен в status={pipeline.status}",
-            from_status=from_status,
-            to_status=pipeline.status,
-            details=details,
-            log_level="debug",
-        )
         return pipeline
 
     def mark_failed(self, pipeline: TorrentPipeline, error: str) -> TorrentPipeline:
@@ -711,17 +719,26 @@ class TorrentPipelineService:
                 self._db, pipeline.id, job_id=self._job_id, event_type="cancelled",
                 message=f"Pipeline {pipeline.id} отменён. {reason}",
                 from_status=before, to_status=self.STATUS_CANCELLED,
-                details={"actor": self._actor, "reason": reason, "info_hash": pipeline.info_hash},
+                details={"actor": self._actor, "reason": reason, "info_hash": pipeline.info_hash,
+                         "retired": True},
                 commit=False,
             )
         self._db.commit()
 
     def mark_cancelled(self, pipeline: TorrentPipeline, reason: str) -> TorrentPipeline:
         from_status = pipeline.status
-        pipeline.status = self.STATUS_CANCELLED
-        pipeline.error = reason
-        self._db.commit()
+        if from_status == self.STATUS_DONE:
+            return pipeline
+        changed = self._db.scalar(
+            update(TorrentPipeline)
+            .where(TorrentPipeline.id == pipeline.id, TorrentPipeline.status == from_status)
+            .values(status=self.STATUS_CANCELLED, error=reason)
+            .returning(TorrentPipeline.id)
+            .execution_options(synchronize_session=False)
+        )
         self._db.refresh(pipeline)
+        if changed is None:
+            return pipeline
         self._record_event(
             pipeline,
             event_type="cancelled",
@@ -847,8 +864,7 @@ class TorrentPipelineService:
                 return self._maybe_promote_slave_complete(pipeline)
             return pipeline
         if pipeline.status in {self.STATUS_MASTER_COMPLETE, self.STATUS_WAITING_SLAVE}:
-            result = self._add_to_slave(pipeline, torrent_bytes)
-            return self._after_slave_add(result)
+            return self._retry_slave_locked(pipeline, torrent_bytes)
         if pipeline.status != self.STATUS_MASTER_ADDED:
             raise RuntimeError(
                 f"Pipeline {pipeline.id} нельзя завершить из status={pipeline.status}"
@@ -871,8 +887,7 @@ class TorrentPipelineService:
                 self._enqueue_hash_torrent(pipeline)
                 return self._maybe_promote_slave_complete(pipeline)
             if pipeline.status in {self.STATUS_MASTER_COMPLETE, self.STATUS_WAITING_SLAVE}:
-                result = self._add_to_slave(pipeline, torrent_bytes)
-                return self._after_slave_add(result)
+                return self._retry_slave_locked(pipeline, torrent_bytes)
             raise RuntimeError(
                 f"Pipeline {pipeline.id} нельзя завершить из status={pipeline.status}"
             )
@@ -880,6 +895,17 @@ class TorrentPipelineService:
         pipeline = claimed
         result = self._add_to_slave(pipeline, torrent_bytes)
         return self._after_slave_add(result)
+
+    def _retry_slave_locked(self, pipeline: TorrentPipeline, torrent_bytes: bytes) -> TorrentPipeline:
+        # Старый master_complete недостаточен после паузы или потери claim.
+        state = self.classify_master_torrent(pipeline)
+        if state == "in_progress":
+            return self.mark_waiting_slave(pipeline, "Master занят загрузкой или проверкой")
+        if state == "missing":
+            if self.recently_resumed_from_cancelled(pipeline):
+                return self.mark_waiting_slave(pipeline, "Ожидаем master после возобновления")
+            return self.mark_cancelled(pipeline, "Торрент отсутствует на master — pipeline cancelled")
+        return self._after_slave_add(self._add_to_slave(pipeline, torrent_bytes))
 
     def _after_slave_add(self, pipeline: TorrentPipeline) -> TorrentPipeline:
         """После add: hash сразу; done только если slave уже complete (не cancel на lag)."""
@@ -1163,23 +1189,10 @@ class TorrentPipelineService:
             )
             qb.auth_log_in()
 
-            passkey = get_setting_value(self._db, "anilibria_passkey", "")
-            prepared = ensure_announce_passkey(torrent_bytes, passkey)
+            passkey = resolve_anilibria_settings(self._db).passkey
             rename, comment, category, tags = self._resolve_qb_meta(pipeline)
-            from app.services.torrent_policy import SOURCE_TAGS, prepare_archive_bytes, reconcile_source_tags, reconcile_trackers
-            source_tags = [tag for tag in tags if tag in SOURCE_TAGS]
-            extra = {}
-            archive = None
-            if source_tags:
-                archive = self._db.scalar(select(TorrentArchive).where(
-                    TorrentArchive.info_hash == pipeline.info_hash).limit(1))
-                if archive is not None:
-                    prepared = prepare_archive_bytes(archive, torrent_bytes, passkey)
-                    quality = archive.quality_json if isinstance(archive.quality_json, dict) else {}
-                    known = quality.get("qb_managed_genres", quality.get("genres", []))
-                    extra["managed_tags"] = list(dict.fromkeys((known if isinstance(known, list) else []) + tags))
-                else:
-                    extra["managed_tags"] = tags
+            policy = DeliveryPolicy.for_pipeline(self._db, pipeline, tags)
+            prepared = policy.prepare(torrent_bytes, passkey)
 
             added_new, comment_ok, tags_ok = qb_add_torrent(
                 qb,
@@ -1188,12 +1201,9 @@ class TorrentPipelineService:
                 comment=comment,
                 category=category,
                 tags=tags,
-                **extra,
+                managed_tags=policy.managed,
             )
-            if source_tags:
-                reconcile_source_tags(qb, pipeline.info_hash, source_tags)
-                if archive is not None and archive.backoffice_trackers:
-                    reconcile_trackers(qb, pipeline.info_hash, passkey)
+            policy.reconcile(qb, pipeline.info_hash, passkey)
             if comment and not comment_ok:
                 self._add_log(
                     f"Pipeline {pipeline.id}: comment не установлен на slave "
@@ -1221,7 +1231,7 @@ class TorrentPipelineService:
             if rename:
                 slave_details["qb_name"] = rename
             return self.mark_slave_added(pipeline, details=slave_details)
-        except RetirementPending as exc:
+        except (RetirementPending, MissingPasskey) as exc:
             return self.mark_waiting_slave(pipeline, str(exc))
         except Exception as exc:
             if should_wait_for_qb(exc):
@@ -1325,18 +1335,18 @@ class TorrentPipelineService:
         archive = self._db.scalar(
             select(TorrentArchive)
             .where(
-                (TorrentArchive.info_hash == pipeline.info_hash)
-                | (TorrentArchive.torrent_id == pipeline.torrent_id)
+                TorrentArchive.release_id == pipeline.release_id,
+                TorrentArchive.torrent_id == pipeline.torrent_id,
+                TorrentArchive.info_hash == pipeline.info_hash,
             )
-            .order_by((TorrentArchive.info_hash == pipeline.info_hash).desc(), TorrentArchive.id.desc())
-            .limit(1)
+            .order_by(TorrentArchive.id.desc()).limit(1)
         )
         if archive is None:
             return None
         path = TorrentArchiveService(self._db).resolve_file_path(archive)
         if not path.exists():
             return None
-        passkey = get_setting_value(self._db, "anilibria_passkey", "")
+        passkey = resolve_anilibria_settings(self._db).passkey
         from app.services.release_source import release_is_offsite
         if release_is_offsite(self._db, pipeline.release_id):
             # Retry может первым обнаружить переход на админку до планового обхода.
@@ -1459,6 +1469,7 @@ class TorrentPipelineService:
         self,
         *,
         load_torrent_bytes,
+        verified_recovery: set[int] | None = None,
     ) -> dict[str, Any]:
         """Сверка pipeline без slave с master (пропущенный webhook).
 
@@ -1480,6 +1491,9 @@ class TorrentPipelineService:
         failed_recoverable = self.get_failed_qb_wait_pipelines()
         for pipeline in failed_recoverable:
             stats["checked"] += 1
+            if verified_recovery is not None and pipeline.id not in verified_recovery:
+                stats["waiting"] += 1
+                continue
             try:
                 state = self.classify_master_torrent(pipeline)
                 if state == "missing":
@@ -1576,6 +1590,8 @@ class TorrentPipelineService:
                     stats["details"].append(
                         {"id": pipeline.id, "hash": pipeline.info_hash, "action": "sent_to_slave"}
                     )
+            except (SourceCheckDeferred, MissingPasskey):
+                stats["waiting"] += 1
             except Exception as exc:
                 if should_wait_for_qb(exc):
                     stats["waiting"] += 1

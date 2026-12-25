@@ -95,7 +95,8 @@ def test_retry_recovers_failed_when_already_on_master(monkeypatch) -> None:
     db = MagicMock()
     pipeline = SimpleNamespace(
         id=55,
-        info_hash="recov",
+        release_id=10,
+        info_hash="a" * 40,
         torrent_id=7,
         status=TorrentPipelineService.STATUS_FAILED,
         error="Master недоступен: Connection refused",
@@ -131,6 +132,7 @@ def test_retry_recovers_failed_when_already_on_master(monkeypatch) -> None:
     monkeypatch.setattr("app.jobs.waiting_master_retry.qbittorrentapi.Client", MagicMock(return_value=MagicMock()))
     al = MagicMock()
     al.passkey = ""
+    al.get_torrents_for_release = AsyncMock(return_value=[{"id": 7, "hash": "a" * 40}])
     monkeypatch.setattr("app.jobs.waiting_master_retry.build_anilibria_client", lambda db: al)
     monkeypatch.setattr("app.jobs.waiting_master_retry.ensure_passkey_stored", AsyncMock(return_value=None))
 
@@ -147,7 +149,8 @@ def test_retry_waiting_master_cancels_missing_api(monkeypatch) -> None:
     db = MagicMock()
     pipeline = SimpleNamespace(
         id=1,
-        info_hash="abc123",
+        release_id=10,
+        info_hash="a" * 40,
         torrent_id=42,
         status=TorrentPipelineService.STATUS_WAITING_MASTER,
         error=None,
@@ -174,7 +177,7 @@ def test_retry_waiting_master_cancels_missing_api(monkeypatch) -> None:
     monkeypatch.setattr("app.jobs.waiting_master_retry.qbittorrentapi.Client", MagicMock(return_value=qb))
     al = MagicMock()
     al.passkey = ""
-    al.torrent_exists = AsyncMock(return_value=False)
+    al.get_torrents_for_release = AsyncMock(return_value=[])
     monkeypatch.setattr("app.jobs.waiting_master_retry.build_anilibria_client", lambda db: al)
     monkeypatch.setattr("app.jobs.waiting_master_retry.ensure_passkey_stored", AsyncMock(return_value=None))
 
@@ -192,7 +195,7 @@ def test_retry_waiting_master_submits_when_api_ok(monkeypatch) -> None:
     pipeline = SimpleNamespace(
         id=2,
         release_id=10,
-        info_hash="def456",
+        info_hash="b" * 40,
         torrent_id=99,
         status=TorrentPipelineService.STATUS_WAITING_MASTER,
         error=None,
@@ -205,6 +208,7 @@ def test_retry_waiting_master_submits_when_api_ok(monkeypatch) -> None:
         return_value=SimpleNamespace(host="h", port=1, username="u", password_encrypted="p")
     )
     service.load_torrent_bytes_from_archive = MagicMock(return_value=b"torrent")  # type: ignore[method-assign]
+    monkeypatch.setattr("app.services.pipeline.torrent_info_hash", lambda _: "b" * 40)
     service._resolve_qb_meta = MagicMock(return_value=(None, None, None, []))  # type: ignore[method-assign]
     service.mark_master_added = MagicMock()  # type: ignore[method-assign]
     service.mark_cancelled = MagicMock()  # type: ignore[method-assign]
@@ -222,7 +226,7 @@ def test_retry_waiting_master_submits_when_api_ok(monkeypatch) -> None:
     monkeypatch.setattr("app.jobs.waiting_master_retry.qb_add_torrent", MagicMock(return_value=(True, True, True)))
     al = MagicMock()
     al.passkey = ""
-    al.torrent_exists = AsyncMock(side_effect=[True])
+    al.get_torrents_for_release = AsyncMock(return_value=[{"id": 99, "hash": "b" * 40}])
     monkeypatch.setattr("app.jobs.waiting_master_retry.build_anilibria_client", lambda db: al)
     monkeypatch.setattr("app.jobs.waiting_master_retry.ensure_passkey_stored", AsyncMock(return_value=None))
 

@@ -22,6 +22,10 @@ AUDIO_DOWNMIX_VALUES = frozenset({"none", "stereo"})
 AUDIO_IDS_NO_STEREO = frozenset({"copy", "none"})
 
 
+class InvalidDefaults(RuntimeError):
+    """Сервер доступен, но автоматический выбор пресетов невозможен."""
+
+
 class VideoKensetsuHttpError(RuntimeError):
     """HTTP-ошибка Video Kensetsu с исходным status_code и текстом тела."""
 
@@ -260,10 +264,13 @@ async def list_presets(base_url: str, *, timeout_sec: float = 15.0, strict_defau
         if (not isinstance(defaults, dict)
                 or any(not isinstance(defaults.get(key), str) or not defaults[key].strip()
                        for key in ("video_id", "audio_id", "audio_downmix"))):
-            raise RuntimeError("Некорректный ответ /api/presets: defaults обязательны для автокодирования")
+            raise InvalidDefaults("Некорректный ответ /api/presets: defaults обязательны для автокодирования")
         # UI historically tolerates malformed defaults; automatic submissions
         # must never repair them into parameters the server did not select.
-        normalize_audio_downmix(defaults["audio_downmix"])
+        try:
+            normalize_audio_downmix(defaults["audio_downmix"])
+        except ValueError as exc:
+            raise InvalidDefaults(str(exc)) from exc
     return {
         "videos": videos,
         "audios": audios,

@@ -102,16 +102,17 @@ def pg(monkeypatch):
 
 
 def _seed_durable_history(engine):
+    # Core INSERT omits nullable fields introduced after 0028 by newer ORM models.
     with Session(engine) as db:
         db.add(Release(release_id=42, release_alias="cache-test", title="Кэш Nova", source="backoffice", source_checked_at=_STAMP))
-        db.add(TorrentArchive(
+        db.execute(TorrentArchive.__table__.insert().values(
             id=1, info_hash=_INFO_HASH, release_id=42, torrent_id=101,
             file_path="/test/archive.torrent", torrent_type="WEB-DL 1080p AVC",
             torrent_description="1-3", quality_json={"codec": {"label": "AVC"}},
             api_created_at=_UPLOADED, created_at=_STAMP, backoffice_trackers=True,
             notification_baseline=True,
         ))
-        db.add(TorrentFile(
+        db.execute(TorrentFile.__table__.insert().values(
             id=1, release_id=42, torrent_id=101, info_hash=_INFO_HASH,
             relative_path="Show/03.mkv", size=123, ui_status="new",
             created_at=_STAMP, updated_at=_STAMP,
@@ -144,7 +145,7 @@ def _seed_durable_history(engine):
             full_path="/test/Show/03.mkv", content_hash="b" * 64, size=123,
             mtime_ns=123456789, ui_status="new", checked_at=_STAMP,
         ))
-        db.add(EncoderAutoItem(
+        db.execute(EncoderAutoItem.__table__.insert().values(
             id=1, release_id=42, generation=3, info_hash=_INFO_HASH,
             relative_path="Show/03.mkv", file_id=1, state="ready",
             block_reason="", policy_revision=7, next_attempt_at=_STAMP,
@@ -230,4 +231,26 @@ def test_0029_upgrade_downgrade_reupgrade_preserves_archive_sla_and_0028_data(pg
     command.upgrade(config, _REVISION)
     with engine.connect() as connection:
         assert connection.scalar(text(f"SELECT count(*) FROM {_CACHE}")) == 0
+    assert _durable_snapshot(engine) == before
+
+
+def test_monitoring_upgrades_leave_existing_records_untouched(pg):
+    """Проверяем обе новые миграции на снимке старой схемы, включая откат."""
+    engine, config = pg
+    command.upgrade(config, _REVISION)
+    _seed_durable_history(engine)
+    before = _durable_snapshot(engine)
+    command.upgrade(config, "0031_monitoring")
+    after = _durable_snapshot(engine)
+    extra = {
+        "torrent_files": {"checking_job_id"},
+        "jobs": {"dispatch_token", "dispatch_until"},
+        "torrent_archive": {"metadata_revision", "qb_retirement"},
+        "encoder_auto_items": {"last_attempt_at", "retry_after", "absent_torrent_id"},
+    }
+    for table, rows in before.items():
+        expected = [json.dumps({**json.loads(row), **dict.fromkeys(extra.get(table, ()))},
+                               sort_keys=True, ensure_ascii=False) for row in rows]
+        assert after[table] == sorted(expected)
+    command.downgrade(config, _REVISION)
     assert _durable_snapshot(engine) == before

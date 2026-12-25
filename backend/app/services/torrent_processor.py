@@ -1,16 +1,17 @@
 from app.utils.datetime_fmt import utcnow
 from typing import Any
-from contextlib import contextmanager
+from contextlib import asynccontextmanager
 
 import qbittorrentapi
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from app.db.models import ExtraUrl, JobLog, QbClient, SeenTorrent, TorrentArchive
+from app.db.models import ExtraUrl, JobLog, QbClient, Release, SeenTorrent, TorrentArchive
 from app.providers.anilibria.client import AniLibriaClient
-from app.providers.anilibria.sources import complete_torrent_list
-from app.services.qb_retirement import RetirementPending, ensure_retired, retired_hashes
+from app.providers.anilibria.sources import SourceCheckDeferred, complete_torrent_list, eligible
+from app.services.qb_retirement import RetirementPending, ensure_retired, retired_hashes, resume_publications
 from app.services.anilibria_auth import ensure_passkey_stored
+from app.services.release_source import managed_genres
 from app.services.sync_outcomes import current_outcome
 from app.services.pipeline import TorrentPipelineService
 from app.services.qbittorrent import (
@@ -126,7 +127,7 @@ class TorrentProcessor:
                     wanted = {t.casefold() for t in desired}
                     from app.services.torrent_policy import SOURCE_TAGS
                     managed = self._managed_qb_genres(info_hash, desired)
-                    extra = (current - wanted - SOURCE_TAGS) if managed is None else (current & {t.casefold() for t in managed} - wanted - SOURCE_TAGS)
+                    extra = (current & {t.casefold() for t in managed}) - wanted - SOURCE_TAGS
                     if wanted.issubset(current) and not extra:
                         return
         except Exception as exc:
@@ -323,8 +324,7 @@ class TorrentProcessor:
             if genres_from_quality_json(quality) == genres:
                 continue
             quality["genres"] = genres
-            previous = quality.get("qb_managed_genres", genres_from_quality_json(row.quality_json))
-            quality["qb_managed_genres"] = list(dict.fromkeys(previous + genres))
+            quality["qb_managed_genres"] = managed_genres(row, genres)
             row.quality_json = quality
             changed = True
         if changed:
@@ -441,14 +441,9 @@ class TorrentProcessor:
             return genres
         return self._genres_from_archives(release_id)
 
-    def _managed_qb_genres(self, info_hash: str, desired: list[str]) -> list[str] | None:
-        from app.providers.anilibria.sources import ReleaseSourceClient
-        if not isinstance(self._al_client, ReleaseSourceClient):
-            return None
+    def _managed_qb_genres(self, info_hash: str, desired: list[str]) -> list[str]:
         archive = self._db.scalar(select(TorrentArchive).where(TorrentArchive.info_hash == info_hash).limit(1))
-        quality = archive.quality_json if archive is not None and isinstance(archive.quality_json, dict) else {}
-        known = quality.get("qb_managed_genres", quality.get("genres", []))
-        return list(dict.fromkeys((known if isinstance(known, list) else []) + desired))
+        return managed_genres(archive, desired)
 
     def _refresh_qb_tags(
         self,
@@ -684,6 +679,17 @@ class TorrentProcessor:
             )
         return updated
 
+    async def _confirm_public_return(self, release_id: int) -> None:
+        if not isinstance(self._al_client, AniLibriaClient):
+            return
+        previous = self._db.get(Release, release_id, populate_existing=True)
+        if previous is None or previous.source != "backoffice":
+            return
+        card = await self._al_client.get_release(release_id)
+        if not isinstance(card, dict) or card.get("id") != release_id or eligible(card):
+            raise SourceCheckDeferred("Возврат из админки на сайт не подтверждён")
+        self._persist_release_ui_meta_from_payload(release_id, card)
+
     async def refresh_release_meta(
         self,
         release_id: int,
@@ -693,7 +699,8 @@ class TorrentProcessor:
         torrent_id_filter: int | None = None,
         release_payload: dict[str, Any] | None = None,
     ) -> dict[str, int]:
-        with self._release_source_update(release_id):
+        async with self._release_source_update(release_id):
+            await self._confirm_public_return(release_id)
             return await self._refresh_release_meta(
                 release_id, release_alias, torrents,
                 torrent_id_filter=torrent_id_filter, release_payload=release_payload,
@@ -885,7 +892,7 @@ class TorrentProcessor:
                     attempts=2,
                     delay_sec=0.15,
                     require_present=require_present,
-                    managed_tags=self._managed_qb_genres(info_hash, genre_tags),
+                    managed_tags=managed_genres(archive, genre_tags),
                 ):
                     tags_updated += 1
                 elif genre_tags:
@@ -1221,8 +1228,8 @@ class TorrentProcessor:
         )
         return {"added": added, "updated": updated, "skipped": skipped, "errors": errors, "waiting_master": waiting}
 
-    @contextmanager
-    def _release_source_update(self, release_id: int):
+    @asynccontextmanager
+    async def _release_source_update(self, release_id: int):
         """Shared release lock and source policy for discovery and scoped metadata."""
         from app.services.release_lock import release_lock
         with release_lock(self._db, release_id):
@@ -1241,6 +1248,10 @@ class TorrentProcessor:
                             if should_wait_for_qb(exc) else self._failure(
                                 release_id, exc, torrent_id=archive.torrent_id, info_hash=archive.info_hash,
                                 operation="source_policy", qb_role=role))
+                    if not self._al_client.passkey:
+                        key = await ensure_passkey_stored(self._db)
+                        if key:
+                            self._al_client.passkey = key
                     apply_release_policy(self._db, release_id, self._qb_clients_for_meta(),
                                          self._al_client.passkey, log=self._add_log, **options)
             finally:
@@ -1256,7 +1267,8 @@ class TorrentProcessor:
         self._retry_targets, self._retry_qb_role, self._policy_targets = targets, role, None
         self._retry_operation = operation
         try:
-            with self._release_source_update(release_id):
+            async with self._release_source_update(release_id):
+                await self._confirm_public_return(release_id)
                 result = await self._process_release(release_id, release_alias, **kwargs)
             if self._has_release_errors(release_id):
                 outcome = current_outcome(self._db, self._job_id)
@@ -1287,6 +1299,8 @@ class TorrentProcessor:
             torrents_payload = prefetched_torrents
         torrents = complete_torrent_list(torrents_payload, release_id)
         retirement_wait: RetirementPending | None = None
+        returned: set[str] = set()
+        pending_return = False
         published = {
             t["id"]: self._normalize_api_info_hash(t.get("info_hash") or t.get("hash"))
             for t in torrents
@@ -1357,6 +1371,12 @@ class TorrentProcessor:
             else:
                 if hashes:
                     self._pipeline.cancel_retired(release_id, hashes)
+                if release_id not in getattr(self._al_client, "source_check_errors", {}):
+                    returned, pending_return = resume_publications(
+                        self._db, release_id, published, job_id=self._job_id, log=self._add_log,
+                    )
+                    if pending_return:
+                        invalidate_release_checkpoint(self._db, release_id)
         if not torrents:
             self._add_log(f"Релиз {release_id}: торренты не найдены", "debug")
             mark_release_processed(
@@ -1389,6 +1409,8 @@ class TorrentProcessor:
             raw_hash = torrent.get("info_hash") or torrent.get("hash")
             info_hash = self._normalize_api_info_hash(raw_hash)
             exists = self._db.scalar(self.build_seen_exists_query(torrent_id, info_hash).limit(1))
+            if info_hash in returned:
+                continue
             if exists is None:
                 all_seen = False
                 break
@@ -1419,7 +1441,7 @@ class TorrentProcessor:
                 force = await self._force_load_release_torrents(
                     release_id,
                     release_alias,
-                    torrents,
+                    [t for t in torrents if published[t["id"]] not in returned],
                 )
                 force_added = int(force.get("added", 0) or 0)
                 force_updated = int(force.get("updated", 0) or 0)
@@ -1455,7 +1477,7 @@ class TorrentProcessor:
                     ),
                     "debug",
                 )
-            if self._retry_targets is None and not self._has_release_errors(release_id):
+            if not pending_return and self._retry_targets is None and not self._has_release_errors(release_id):
                 mark_release_processed(
                     self._db, release_id, updated_at=list_updated_at,
                     fresh_at=list_fresh_at, torrents_fingerprint_value=fingerprint,
@@ -1547,7 +1569,7 @@ class TorrentProcessor:
 
             exists = self._db.scalar(self.build_seen_exists_query(torrent_id, info_hash).limit(1))
             hash_mismatch = self._archive_hash_mismatches(torrent)
-            if exists is not None and not hash_mismatch:
+            if info_hash in returned or (exists is not None and not hash_mismatch):
                 if refresh_qb_meta:
                     meta = await self._refresh_release_meta(
                         release_id, release_alias, [{**torrent, "id": torrent_id}],
@@ -1555,7 +1577,7 @@ class TorrentProcessor:
                     )
                     for key in ("comments", "tags", "renames"):
                         stats[key] += int(meta.get(key, 0) or 0)
-                if force_qb_load:
+                if force_qb_load and info_hash not in returned:
                     force = await self._force_load_release_torrents(
                         release_id,
                         release_alias,
@@ -1742,7 +1764,7 @@ class TorrentProcessor:
         errors += stats.get("errors", 0)
         if self._has_release_errors(release_id):
             errors = max(1, errors)
-        if errors == 0 and self._retry_targets is None:
+        if not pending_return and errors == 0 and self._retry_targets is None:
             mark_release_processed(
                 self._db,
                 release_id,

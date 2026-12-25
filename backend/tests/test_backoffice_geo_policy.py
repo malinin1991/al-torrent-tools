@@ -149,3 +149,58 @@ def test_unconfirmed_source_does_not_clear_reserved_tags_or_change_trackers(db, 
 
     assert qb.tags == before and qb.trackers == ["http://old"]
     assert path.read_bytes() == RAW and not archive.backoffice_trackers
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_public_genres_only_replace_known_managed_tags(db, known):
+    from app.providers.anilibria.client import AniLibriaClient
+
+    db.add_all([
+        Job(id=1, type="ongoing", status="running", params_json={}),
+        TorrentArchive(release_id=1, torrent_id=10, info_hash=HASH, file_path="a",
+                       quality_json={"qb_managed_genres": ["Драма"]} if known else {}),
+    ])
+    db.commit()
+    processor = TorrentProcessor(db, 1, AniLibriaClient(base_url="https://public.test"))
+    clients = [("master", PolicyQb()), ("slave", PolicyQb())]
+    processor._refresh_qb_tags(release_id=1, torrents=[{"id": 10, "hash": HASH}],
+                               genre_tags=["Комедия"], clients=clients)
+    for _, client in clients:
+        assert {"manual", "geo", "Комедия", "site"} <= client.tags
+        assert ("Драма" in client.tags) is not known
+
+
+@pytest.mark.parametrize("role", ["master", "slave"])
+def test_geo_only_retry_preserves_custom_tags_and_repairs_trackers(db, monkeypatch, tmp_path, role):
+    from app.db.models import QbClient, TorrentPipeline
+    from app.jobs.waiting_master_retry import _add_pipeline_to_master
+    from app.services import qbittorrent
+    from app.services.pipeline import TorrentPipelineService
+
+    qb = PolicyQb()
+    qb.auth_log_in = lambda: None
+    qb.torrents_add = lambda **kw: None
+    monkeypatch.setattr(qbittorrent.qbittorrentapi, "Client", lambda **kw: qb)
+    monkeypatch.setattr(qbittorrent, "time", SimpleNamespace(sleep=lambda _: None))
+    monkeypatch.setattr(qbittorrent, "_set_torrent_comment_after_add", lambda *_: True)
+    path = tmp_path / "geo.torrent"
+    path.write_bytes(RAW)
+    pipe = TorrentPipeline(release_id=1, torrent_id=10, info_hash=HASH, status="waiting_" + role)
+    db.add_all([
+        Job(id=1, type="ongoing", status="running", params_json={}), pipe,
+        Release(release_id=1, source="backoffice", is_blocked_by_geo=True),
+        QbClient(name=role, role=role, host=role, username="user"),
+        TorrentArchive(release_id=1, torrent_id=10, info_hash=HASH, file_path=str(path),
+                       quality_json={"_source": "backoffice", "genres": [], "qb_managed_genres": ["Драма"]},
+                       backoffice_trackers=True),
+        Setting(key="anilibria_passkey", value="test-key"),
+    ])
+    db.commit()
+    service = TorrentPipelineService(db, job_id=1)
+    monkeypatch.setattr(service, "_sync_composition_best_effort", lambda *_: None)
+    if role == "master":
+        assert asyncio.run(_add_pipeline_to_master(service, SimpleNamespace(passkey="test-key"), qb, pipe))
+    else:
+        assert service._add_to_slave(pipe, RAW).status == "slave_added"
+    assert qb.tags == {"manual", "geo"}
+    assert set(qb.trackers) == set(tracker_urls("test-key"))

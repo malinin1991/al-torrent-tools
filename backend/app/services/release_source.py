@@ -1,9 +1,49 @@
 """Общая политика источника для qB и отображения."""
 
+from dataclasses import dataclass
+
 from sqlalchemy import select
 
 from app.db.models import Release, TorrentArchive
 from app.services.torrent_policy import reconcile_source_tags, reconcile_trackers, replace_trackers, source_tags
+
+
+def managed_genres(archive, desired: list[str]) -> list[str]:
+    quality = getattr(archive, "quality_json", None)
+    if not isinstance(quality, dict):
+        return list(desired)
+    known = quality.get("qb_managed_genres", quality.get("genres"))
+    previous = [s for s in known if isinstance(s, str)] if isinstance(known, list) else []
+    return list(dict.fromkeys(previous + desired))
+
+
+@dataclass(frozen=True)
+class DeliveryPolicy:
+    managed: list[str]
+    source: list[str] | None
+    trackers: bool
+
+    @classmethod
+    def for_pipeline(cls, db, pipeline, tags):
+        archive = db.scalar(select(TorrentArchive).where(
+            TorrentArchive.release_id == pipeline.release_id,
+            TorrentArchive.torrent_id == pipeline.torrent_id,
+            TorrentArchive.info_hash == pipeline.info_hash,
+        ))
+        offsite = release_is_offsite(db, pipeline.release_id)
+        source = tags_for_release(db, pipeline.release_id)
+        return cls(managed_genres(archive, tags), source if source or offsite else None,
+                   offsite or getattr(archive, "backoffice_trackers", False) is True)
+
+    def prepare(self, data: bytes, passkey: str) -> bytes:
+        from app.services.qbittorrent import ensure_announce_passkey
+        return replace_trackers(data, passkey) if self.trackers else ensure_announce_passkey(data, passkey)
+
+    def reconcile(self, qb, info_hash, passkey):
+        if self.source is not None:
+            reconcile_source_tags(qb, info_hash, self.source)
+        if self.trackers:
+            reconcile_trackers(qb, info_hash, passkey)
 
 
 def tags_for_release(db, release_id: int) -> list[str]:

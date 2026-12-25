@@ -10,6 +10,7 @@ from app.db.models import JobLog, TorrentPipeline
 from app.jobs.pipeline_reconcile import load_torrent_bytes_with_fallback
 from app.services.job_runner import JobStopRequested, is_stop_requested
 from app.services.pipeline import TorrentPipelineService
+from app.services.torrent_policy import MissingPasskey
 
 
 def _merge_resume_stats(total: dict[str, Any], part: dict[str, Any]) -> None:
@@ -92,6 +93,11 @@ async def run_pipeline_resume_cancelled(db: Session, job_id: int, params: dict[s
         torrent_bytes: bytes | None = None
         try:
             torrent_bytes = await load_torrent_bytes_with_fallback(db, service, pipeline)
+        except MissingPasskey as exc:
+            stats["waiting"] += 1
+            stats["details"].append({"id": pipeline.id, "action": "waiting", "error": str(exc)})
+            service._add_log(str(exc), "warning")
+            continue
         except Exception:
             torrent_bytes = service.load_torrent_bytes_from_archive(pipeline)
 

@@ -314,3 +314,135 @@ def test_invalidated_owner_connection_allows_orphan_reclaim(pg):
     with pg() as db:
         assert reclaim_orphan_jobs(db) == [job_id]
     assert snapshot(pg, job_id)[0] == 'cancelled'
+
+
+@pytest.mark.parametrize("retire", [True, False])
+def test_slave_webhook_uses_atomic_transition_and_audit(pg, retire):
+    from app.api.rest import _qb_complete_slave_role
+    from app.db.models import PipelineEvent, TorrentPipeline
+    from app.services.pipeline import TorrentPipelineService
+
+    with pg() as db:
+        TorrentPipeline.__table__.create(db.get_bind())
+        PipelineEvent.__table__.create(db.get_bind())
+        pipe = TorrentPipeline(release_id=14, torrent_id=123, info_hash="a"*40, status="slave_added")
+        db.add(pipe)
+        db.commit()
+        service = TorrentPipelineService(db, actor="webhook")
+
+        def during_qb_request(pipeline):
+            with pg() as other:
+                concurrent = TorrentPipelineService(other, actor="poll")
+                if retire:
+                    concurrent.cancel_retired(14, {"a"*40})
+                else:
+                    concurrent.mark_done(other.get(TorrentPipeline, pipeline.id))
+            return "complete"
+
+        service.classify_slave_torrent = during_qb_request
+        result = asyncio.run(_qb_complete_slave_role(service, pipe))
+        assert result["ok"] is (not retire)
+        assert pipe.status == ("cancelled" if retire else "done")
+        assert list(db.execute(select(PipelineEvent.from_status, PipelineEvent.to_status))) == [
+            ("slave_added", pipe.status)
+        ]
+
+
+def test_pending_owner_renews_until_executor_starts(pg, monkeypatch):
+    runner = JobRunner()
+    invoked = []
+
+    async def handler(db, job_id, params):
+        invoked.append(job_id)
+
+    runner.register("demo", handler)
+    job_id = make_job(pg)
+    gate = threading.Event()
+    now = utcnow()
+
+    async def queued():
+        task = runner.schedule_job(job_id)
+        try:
+            await runner.schedule_job(job_id)
+            monkeypatch.setattr(module, "utcnow", lambda: now + timedelta(seconds=61))
+            with pg() as db:
+                token = db.get(Job, job_id).dispatch_token
+                assert token in module._queued_tokens
+                assert reclaim_orphan_jobs(db) == []
+            module._renew_dispatches((token,))
+            monkeypatch.setattr(module, "utcnow", lambda: now + timedelta(seconds=160))
+            with pg() as db:
+                assert reclaim_stale_jobs(db, max_age_minutes=1) == []
+                assert reclaim_orphan_jobs(db) == []
+        finally:
+            gate.set()
+        await task
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        monkeypatch.setattr(module, "_job_executor", pool)
+        pool.submit(gate.wait, 10)
+        asyncio.run(queued())
+    assert invoked == [job_id]
+    assert snapshot(pg, job_id)[0] == "success"
+    with pg() as db:
+        assert db.get(Job, job_id).dispatch_token is None
+
+
+def test_pending_dead_owner_expires(pg, monkeypatch):
+    job_id = make_job(pg)
+    assert module._reserve_dispatch(job_id)
+    now = utcnow()
+    monkeypatch.setattr(module, "utcnow", lambda: now + timedelta(seconds=121))
+    with pg() as db:
+        assert reclaim_orphan_jobs(db) == [job_id]
+
+
+def test_pending_dispatch_retries_when_reclaimer_holds_lock(pg, monkeypatch):
+    runner = JobRunner()
+    job_id = make_job(pg)
+    invoked = []
+
+    async def handler(db, jid, params):
+        invoked.append(jid)
+
+    runner.register("demo", handler)
+    busy = threading.Event()
+    hold = module._hold_run_lock
+
+    def observe(jid):
+        lock = hold(jid)
+        if lock is None:
+            busy.set()
+        return lock
+
+    monkeypatch.setattr(module, "_hold_run_lock", observe)
+
+    async def run_with_conflict():
+        lock = hold(job_id)
+        try:
+            task = runner.schedule_job(job_id)
+            assert await asyncio.to_thread(busy.wait, 3)
+        finally:
+            module._release_run_lock(lock, job_id)
+        await asyncio.wait_for(task, 5)
+
+    asyncio.run(run_with_conflict())
+    assert invoked == [job_id]
+
+
+def test_late_missing_cannot_cancel_already_completed_slave(pg):
+    from app.db.models import PipelineEvent, TorrentPipeline
+    from app.services.pipeline import TorrentPipelineService
+
+    with pg() as polling:
+        TorrentPipeline.__table__.create(polling.get_bind())
+        PipelineEvent.__table__.create(polling.get_bind())
+        pipe = TorrentPipeline(release_id=14, torrent_id=123, info_hash="a"*40, status="slave_added")
+        polling.add(pipe)
+        polling.commit()
+        with pg() as webhook:
+            TorrentPipelineService(webhook).mark_done(webhook.get(TorrentPipeline, pipe.id))
+        assert pipe.status == "slave_added"
+        TorrentPipelineService(polling).mark_cancelled(pipe, "Торрент отсутствует на slave")
+        assert pipe.status == "done"
+        assert polling.scalars(select(PipelineEvent.to_status)).all() == ["done"]

@@ -10,7 +10,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db.models import JobLog, TorrentFile
+from app.services.anilibria_auth import ensure_passkey_stored
 from app.services.file_tracker import FileTrackerService
+from app.services.torrent_policy import MissingPasskey
 from app.services.hevc_notifications import enqueue_new_release_notification
 from app.services.job_runner import JobStopRequested, is_stop_requested
 from app.services.pipeline import TorrentPipelineService, record_pipeline_event
@@ -75,11 +77,17 @@ async def run_hash_torrent(db: Session, job_id: int, params: dict[str, Any]) -> 
         )
 
     tracker = FileTrackerService(db, job_id=job_id)
-    result = tracker.track_torrent(
-        info_hash=info_hash,
-        torrent_id=torrent_id,
-        release_id=release_id,
-    )
+    def track():
+        return tracker.track_torrent(info_hash=info_hash, torrent_id=torrent_id, release_id=release_id)
+
+    try:
+        result = track()
+    except MissingPasskey as exc:
+        # Preparing the archive failed before composition or hashing began.
+        if not await ensure_passkey_stored(db):
+            _add_log(db, job_id, str(exc), "warning")
+            raise JobPartialFailure(str(exc)) from exc
+        result = track()
     if result.skipped_reason:
         skip_msg = f"hash_torrent: пропуск — {result.skipped_reason}"
         _add_log(db, job_id, skip_msg, "warning")

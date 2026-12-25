@@ -1,3 +1,4 @@
+import httpx
 from sqlalchemy.orm import Session
 
 from app.db.models import Setting
@@ -41,17 +42,22 @@ def resolve_anilibria_password(db: Session | None, form_password: str = "") -> s
 
 
 async def ensure_passkey_stored(db: Session) -> str | None:
-    """Если passkey нет в БД, но есть token — подтянуть из профиля и сохранить."""
-    from app.services.runtime_settings import get_setting_value
+    """БД → окружение → профиль. Сохраняем только ответ профиля."""
+    from app.services.runtime_settings import resolve_anilibria_settings
 
-    existing = get_setting_value(db, "anilibria_passkey", "")
+    existing = resolve_anilibria_settings(db).passkey
     if existing.strip():
         return existing.strip()
 
     client = build_anilibria_client(db)
     if not client.bearer_token:
         return None
-    passkey = await client.get_my_passkey()
+    try:
+        passkey = await client.get_my_passkey()
+    except (httpx.HTTPError, RuntimeError, ValueError):
+        # Профиль может быть недоступен. Причину ожидания сообщит операция,
+        # которой необходим passkey, без URL или ответа API.
+        return None
     if passkey:
         upsert_setting(db, "anilibria_passkey", passkey)
         db.commit()

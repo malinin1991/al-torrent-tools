@@ -156,7 +156,7 @@ def test_process_completion_happy_path_adds_to_slave(monkeypatch: pytest.MonkeyP
     fake_client_cls = MagicMock(return_value=qb)
     monkeypatch.setattr("app.services.pipeline.qbittorrentapi.Client", fake_client_cls)
     monkeypatch.setattr("app.services.pipeline.get_setting_value", lambda *a, **k: "testpk")
-    monkeypatch.setattr("app.services.pipeline.ensure_announce_passkey", lambda data, pk: data)
+    monkeypatch.setattr("app.services.qbittorrent.ensure_announce_passkey", lambda data, pk: data)
     monkeypatch.setattr("app.services.qbittorrent.time.sleep", lambda *_: None)
 
     def mark_slave(p: SimpleNamespace, **_kwargs) -> SimpleNamespace:
@@ -186,6 +186,7 @@ def test_process_completion_resumes_master_complete(monkeypatch: pytest.MonkeyPa
     db = MagicMock()
     service = TorrentPipelineService(db)
     pipeline = _pipeline(status=TorrentPipelineService.STATUS_MASTER_COMPLETE)
+    service.classify_master_torrent = MagicMock(return_value="complete")
 
     service._claim_master_complete = MagicMock()  # type: ignore[method-assign]
     service._enqueue_hash_torrent = MagicMock()  # type: ignore[method-assign]
@@ -194,7 +195,7 @@ def test_process_completion_resumes_master_complete(monkeypatch: pytest.MonkeyPa
     service._resolve_qb_meta = MagicMock(return_value=(None, None, None, []))  # type: ignore[method-assign]
     monkeypatch.setattr("app.services.pipeline.qbittorrentapi.Client", MagicMock(return_value=MagicMock()))
     monkeypatch.setattr("app.services.pipeline.get_setting_value", lambda *a, **k: "")
-    monkeypatch.setattr("app.services.pipeline.ensure_announce_passkey", lambda data, pk: data)
+    monkeypatch.setattr("app.services.qbittorrent.ensure_announce_passkey", lambda data, pk: data)
     monkeypatch.setattr("app.services.pipeline.qb_add_torrent", MagicMock(return_value=(True, True, True)))
 
     def mark_slave(p: SimpleNamespace, **_kwargs) -> SimpleNamespace:
@@ -608,6 +609,7 @@ def test_process_completion_slave_auth_error_goes_waiting(monkeypatch: pytest.Mo
     db = MagicMock()
     service = TorrentPipelineService(db)
     pipeline = _pipeline(status=TorrentPipelineService.STATUS_MASTER_COMPLETE)
+    service.classify_master_torrent = MagicMock(return_value="complete")
 
     service._enqueue_hash_torrent = MagicMock()  # type: ignore[method-assign]
     slave = SimpleNamespace(host="slave.local", port=8080, username="u", password_encrypted="p")
@@ -618,7 +620,7 @@ def test_process_completion_slave_auth_error_goes_waiting(monkeypatch: pytest.Mo
     qb.auth_log_in.side_effect = LoginFailed("bad password")
     monkeypatch.setattr("app.services.pipeline.qbittorrentapi.Client", MagicMock(return_value=qb))
     monkeypatch.setattr("app.services.pipeline.get_setting_value", lambda *a, **k: "")
-    monkeypatch.setattr("app.services.pipeline.ensure_announce_passkey", lambda data, pk: data)
+    monkeypatch.setattr("app.services.qbittorrent.ensure_announce_passkey", lambda data, pk: data)
 
     def mark_waiting(p: SimpleNamespace, reason: str | None = None) -> SimpleNamespace:
         p.status = TorrentPipelineService.STATUS_WAITING_SLAVE
@@ -653,7 +655,7 @@ def test_process_completion_slave_unavailable_goes_waiting(monkeypatch: pytest.M
     qb.auth_log_in.side_effect = APIConnectionError("connection refused")
     monkeypatch.setattr("app.services.pipeline.qbittorrentapi.Client", MagicMock(return_value=qb))
     monkeypatch.setattr("app.services.pipeline.get_setting_value", lambda *a, **k: "")
-    monkeypatch.setattr("app.services.pipeline.ensure_announce_passkey", lambda data, pk: data)
+    monkeypatch.setattr("app.services.qbittorrent.ensure_announce_passkey", lambda data, pk: data)
 
     def mark_waiting(p: SimpleNamespace, reason: str | None = None) -> SimpleNamespace:
         p.status = TorrentPipelineService.STATUS_WAITING_SLAVE
@@ -691,7 +693,7 @@ def test_process_completion_conflict_on_slave_is_success(monkeypatch: pytest.Mon
     qb.torrents_add.side_effect = Conflict409Error("Conflict")
     monkeypatch.setattr("app.services.pipeline.qbittorrentapi.Client", MagicMock(return_value=qb))
     monkeypatch.setattr("app.services.pipeline.get_setting_value", lambda *a, **k: "")
-    monkeypatch.setattr("app.services.pipeline.ensure_announce_passkey", lambda data, pk: data)
+    monkeypatch.setattr("app.services.qbittorrent.ensure_announce_passkey", lambda data, pk: data)
 
     def mark_slave(p: SimpleNamespace, **_kwargs) -> SimpleNamespace:
         p.status = TorrentPipelineService.STATUS_SLAVE_ADDED
@@ -734,7 +736,7 @@ def test_process_completion_conflict_already_complete_marks_done(
     qb.torrents_add.side_effect = Conflict409Error("Conflict")
     monkeypatch.setattr("app.services.pipeline.qbittorrentapi.Client", MagicMock(return_value=qb))
     monkeypatch.setattr("app.services.pipeline.get_setting_value", lambda *a, **k: "")
-    monkeypatch.setattr("app.services.pipeline.ensure_announce_passkey", lambda data, pk: data)
+    monkeypatch.setattr("app.services.qbittorrent.ensure_announce_passkey", lambda data, pk: data)
 
     def mark_slave(p: SimpleNamespace, **_kwargs) -> SimpleNamespace:
         p.status = TorrentPipelineService.STATUS_SLAVE_ADDED
@@ -781,7 +783,7 @@ def test_process_completion_after_add_missing_stays_slave_added(
     qb.torrents_add.side_effect = Conflict409Error("Conflict")
     monkeypatch.setattr("app.services.pipeline.qbittorrentapi.Client", MagicMock(return_value=qb))
     monkeypatch.setattr("app.services.pipeline.get_setting_value", lambda *a, **k: "")
-    monkeypatch.setattr("app.services.pipeline.ensure_announce_passkey", lambda data, pk: data)
+    monkeypatch.setattr("app.services.qbittorrent.ensure_announce_passkey", lambda data, pk: data)
 
     def mark_slave(p: SimpleNamespace, **_kwargs) -> SimpleNamespace:
         p.status = TorrentPipelineService.STATUS_SLAVE_ADDED

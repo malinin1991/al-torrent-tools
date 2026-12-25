@@ -299,7 +299,7 @@ def settings_page(request: Request, db: Session = Depends(get_db)) -> HTMLRespon
     settings_map = {row.key: row.value for row in rows}
     settings_map.setdefault("anilibria_admin_base_url", settings.anilibria_admin_base_url)
     has_anilibria_token = bool((settings_map.get("anilibria_bearer_token") or "").strip())
-    has_anilibria_passkey = bool((settings_map.get("anilibria_passkey") or "").strip())
+    has_anilibria_passkey = bool((settings_map.get("anilibria_passkey") or settings.anilibria_passkey).strip())
     has_telegram_token = bool((settings_map.get("telegram_bot_token") or "").strip())
     has_telegram_hevc_token = bool(
         (settings_map.get("telegram_hevc_bot_token") or "").strip()

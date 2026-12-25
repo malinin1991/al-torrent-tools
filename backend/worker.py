@@ -15,6 +15,8 @@ from app.core.config import settings
 from app.db.models import Setting
 from app.db.session import SessionLocal
 from app.jobs.pipeline_reconcile import load_torrent_bytes_with_fallback
+from app.providers.anilibria.sources import SourceCheckDeferred
+from app.services.torrent_policy import MissingPasskey
 from app.services.job_catalog import FULL_SYNC_DAILY_HOUR, FULL_SYNC_DAILY_MINUTE
 from app.services.job_runner import (
     JobAlreadyRunningError,
@@ -99,6 +101,8 @@ async def _poll_master_pipeline_tick() -> None:
                 if torrent_bytes is None:
                     raise RuntimeError("Нет .torrent в архиве и не удалось загрузить файл")
                 pipeline_service.process_completion(pipeline, torrent_bytes)
+            except (SourceCheckDeferred, MissingPasskey) as exc:
+                logger.warning("Pipeline %s: %s", pipeline.id, exc)
             except Exception as exc:
                 if should_wait_for_qb(exc):
                     # Не failed: master/slave временно недоступен — оставить master_added
@@ -177,6 +181,12 @@ def _reschedule_if_needed(scheduler: AsyncIOScheduler, job_id: str, seconds: int
 
 
 async def _reclaim_stale_jobs() -> None:
+    await asyncio.to_thread(_reclaim_and_recover)
+
+
+def _reclaim_and_recover() -> None:
+    from app.services.qb_inventory import recover_hash_checks
+
     with SessionLocal() as db:
         orphans = reclaim_orphan_jobs(db)
         if orphans:
@@ -184,6 +194,7 @@ async def _reclaim_stale_jobs() -> None:
         cancelled = reclaim_stale_jobs(db)
         if cancelled:
             logger.warning("Reclaim: отменены зависшие джобы: %s", cancelled)
+        recover_hash_checks(db)
 
 
 async def _sync_hevc_overdue() -> None:

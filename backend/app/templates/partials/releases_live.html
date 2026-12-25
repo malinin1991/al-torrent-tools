@@ -29,6 +29,9 @@
         {% endif %}
         {% if group.source == 'backoffice' %}
         <span class="member-tag source-tag--backoffice" title="Админка · нет на сайте" aria-label="Источник: админка, нет на сайте">B</span>
+        {% if group.source_checked_at %}
+        <span class="muted">Источник подтверждён <time class="local-time" datetime="{{ group.source_checked_at|as_utc_iso }}">{{ group.source_checked_at }}</time></span>
+        {% endif %}
         {% elif group.source == 'site' %}
         <span class="member-tag source-tag--site" title="Сайт" aria-label="Источник: сайт">L</span>
         {% endif %}

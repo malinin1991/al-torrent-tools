@@ -204,6 +204,7 @@ def test_process_completion_retry_enqueues_hash_if_needed() -> None:
         status=TorrentPipelineService.STATUS_SLAVE_ADDED,
         error=None,
     )
+    service.classify_master_torrent = MagicMock(return_value="complete")
     service._add_to_slave = MagicMock(return_value=done)  # type: ignore[method-assign]
     enqueue = MagicMock()
     service._enqueue_hash_torrent = enqueue  # type: ignore[method-assign]

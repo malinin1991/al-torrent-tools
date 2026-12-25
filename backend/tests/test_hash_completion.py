@@ -577,3 +577,31 @@ def test_old_id_same_hash_does_not_block_or_overwrite_new_delivery(release, retr
     service._enqueue_hash_torrent(current)
     next_job, = db.scalars(select(Job).where(Job.status == "pending")).all()
     assert next_job.params_json == release.params
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_hash_job_retries_archive_preparation_after_profile_lookup(release, monkeypatch, available):
+    from app.core.config import settings
+    from app.db.models import Setting, TorrentArchive
+
+    monkeypatch.setattr(settings, "anilibria_passkey", "")
+    archive = release.db.scalar(select(TorrentArchive).where(
+        TorrentArchive.info_hash == release.params["info_hash"]))
+    archive.backoffice_trackers = True
+    release.db.commit()
+    calls = []
+
+    async def lookup(db):
+        calls.append(True)
+        if available:
+            db.add(Setting(key="anilibria_passkey", value="profile-key"))
+            db.commit()
+            return "profile-key"
+        return None
+
+    monkeypatch.setattr("app.jobs.hash_torrent.ensure_passkey_stored", lookup)
+    job = release.run()
+    assert calls == [True]
+    assert job.status == ("success" if available else "partial"), job.error
+    if not available:
+        assert "passkey" in job.error

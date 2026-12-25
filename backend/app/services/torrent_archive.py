@@ -361,6 +361,8 @@ class TorrentArchiveService:
             )
             self._db.add(archive)
         else:
+            if (archive.release_id, archive.torrent_id, archive.info_hash) != (release_id, torrent_id, safe_hash):
+                archive.qb_retirement = None
             archive.info_hash = safe_hash
             archive.torrent_id = torrent_id
             archive.release_id = release_id

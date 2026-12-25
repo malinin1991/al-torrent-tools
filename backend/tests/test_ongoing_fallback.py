@@ -7,7 +7,7 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
-from app.db.models import ExtraUrl, OngoingWatch, Job, JobLog, JobSyncFailure
+from app.db.models import ExtraUrl, OngoingWatch, Job, JobLog, JobSyncFailure, Release
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.compiler import compiles
 from app.jobs import ongoing
@@ -28,6 +28,7 @@ def _jsonb(*args, **kwargs):
 @pytest.fixture
 def db():
     engine = create_engine("sqlite://")
+    Release.__table__.create(engine)
     OngoingWatch.__table__.create(engine)
     ExtraUrl.__table__.create(engine)
     Job.__table__.create(engine)

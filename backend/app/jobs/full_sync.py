@@ -1,11 +1,15 @@
 import asyncio
+from collections import defaultdict
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.db.models import JobLog, Setting, TorrentArchive
+from app.db.models import JobLog, Release, Setting, TorrentArchive
+from app.providers.anilibria.client import AniLibriaNotFoundError
+from app.providers.anilibria.sources import ReleaseSourceClient, eligible
+from app.services.release_lock import release_lock
 from app.services.file_tracker import mark_missing_api_present_false
 from app.services.job_runner import JobStopRequested, is_stop_requested
 from app.services.release_checkpoint import normalize_api_datetime
@@ -82,6 +86,45 @@ def _flush_batch_summary(
     return TorrentProcessor.empty_release_stats()
 
 
+async def _recheck_missing_releases(db, job_id, client, processor, initial, *, force_qb_load):
+    """Only revisit releases absent from both passes. A catalog omission is not proof."""
+    outcome = current_outcome(db, job_id)
+    public = client.public if isinstance(client, ReleaseSourceClient) else client
+    protected = set(db.scalars(select(Release.release_id).where(Release.source == "backoffice")))
+    checked = {int(rid) for rid in outcome.releases}
+    removed = 0
+    for rid in sorted(initial.keys() - checked - protected):
+        if is_stop_requested(db, job_id):
+            raise JobStopRequested()
+        try:
+            with release_lock(db, rid):
+                release = db.get(Release, rid, populate_existing=True)
+                if release and release.source == "backoffice":
+                    continue
+                try:
+                    card = await public.get_release(rid)
+                except AniLibriaNotFoundError:
+                    # Only release-level 404, never an error loading its torrents.
+                    removed += mark_missing_api_present_false(
+                        db, initial[rid], release_id=rid, preserve_release_ids=protected,
+                    )
+                    continue
+                if not isinstance(card, dict) or card.get("id") != rid:
+                    raise ValueError("Некорректная публичная карточка релиза")
+                if eligible(card) and not isinstance(client, ReleaseSourceClient):
+                    continue
+                part = await processor.process_release(
+                    release_id=rid, refresh_qb_meta=True, force_qb_load=force_qb_load,
+                )
+                outcome.release(rid, part)
+        except JobStopRequested:
+            raise
+        except Exception as exc:
+            db.rollback()
+            outcome.failure(release_id=rid, source="site", message=exc)
+    return removed
+
+
 @sync_job
 async def run_full_sync(db: Session, job_id: int, params: dict[str, Any]) -> None:
     force_qb_load = bool(params.get("force_qb_load", False))
@@ -114,7 +157,16 @@ async def run_full_sync(db: Session, job_id: int, params: dict[str, Any]) -> Non
     total_stats = TorrentProcessor.empty_release_stats()
     batch_stats = TorrentProcessor.empty_release_stats()
     batch_releases = 0
-    seen_torrent_ids: set[int] = set()
+    # Freeze archive identities, never a global negative list of torrent IDs.
+    initial = defaultdict(set)
+    for rid, archive_id in db.execute(select(TorrentArchive.release_id, TorrentArchive.id).where(
+        TorrentArchive.api_present.is_(True), TorrentArchive.superseded.is_(False),
+        ~select(Release.release_id).where(
+            Release.release_id == TorrentArchive.release_id, Release.source == "backoffice"
+        ).exists(),
+    )):
+        initial[rid].add(archive_id)
+    has_public_torrents = False
 
     while page <= total_pages:
         if is_stop_requested(db, job_id):
@@ -176,14 +228,10 @@ async def run_full_sync(db: Session, job_id: int, params: dict[str, Any]) -> Non
                     refresh_qb_meta=True,
                     force_qb_load=force_qb_load,
                 )
-                # present torrent_ids уже выставлены в process_release; собираем для финального sweep
-                present = db.scalars(
-                    select(TorrentArchive.torrent_id).where(
-                        TorrentArchive.release_id == release_id,
-                        TorrentArchive.api_present.is_(True),
-                    )
-                ).all()
-                seen_torrent_ids.update(int(x) for x in present)
+                if not has_public_torrents:
+                    has_public_torrents = db.scalar(select(TorrentArchive.id).where(
+                        TorrentArchive.release_id == release_id, TorrentArchive.api_present.is_(True),
+                    ).limit(1)) is not None
 
                 TorrentProcessor.merge_release_stats(batch_stats, part)
                 TorrentProcessor.merge_release_stats(total_stats, part)
@@ -215,21 +263,16 @@ async def run_full_sync(db: Session, job_id: int, params: dict[str, Any]) -> Non
                 await asyncio.sleep(pause_sec)
         page += 1
 
-    from app.providers.anilibria.sources import ReleaseSourceClient
-    preserve_release_ids = set()
     if isinstance(al_client, ReleaseSourceClient):
         from app.jobs.backoffice_sync import run_backoffice_sync
-        from app.db.models import Release
         _add_log(db, job_id, "Full sync: обход админки — скрытые, copyright-blocked и геоблокированные релизы")
         await run_backoffice_sync(db, job_id, {"force_qb_load": True} if force_qb_load else {})
-        preserve_release_ids = set(db.scalars(select(Release.release_id).where(Release.source == "backoffice")).all())
     if not scan.complete or current_outcome(db, job_id).failures:
         _add_log(db, job_id, "Full sync: пропуск глобального api_present sweep — есть ошибки обхода", "warning")
-    elif seen_torrent_ids:
-        if preserve_release_ids:
-            archived = mark_missing_api_present_false(db, seen_torrent_ids, preserve_release_ids=preserve_release_ids)
-        else:
-            archived = mark_missing_api_present_false(db, seen_torrent_ids)
+    elif has_public_torrents:
+        archived = await _recheck_missing_releases(
+            db, job_id, al_client, processor, initial, force_qb_load=force_qb_load,
+        )
         _add_log(db, job_id, f"Full sync: api_present=false для отсутствующих в API: {archived}")
     else:
         _add_log(

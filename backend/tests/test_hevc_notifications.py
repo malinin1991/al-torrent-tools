@@ -601,3 +601,66 @@ def test_missing_resolved_before_deadline_does_not_send(db):
         == 0
     )
     assert db.scalars(select(TelegramOutbox)).all() == []
+
+
+@pytest.mark.parametrize("change", ["avc", "hevc", "transient", "unchanged"])
+def test_edit_retry_rechecks_original_pair_after_hashes_ready(db, overdue_avc, monkeypatch, change):
+    original = _queued_overdue(db)
+    clock = NOW + timedelta(minutes=15)
+    claim = telegram_outbox.claim_next_outbox(db, bot_key="hevc", now=clock)
+    assert telegram_outbox.finalize_outbox(db, claim.id, claim.token, status="sent", message_id=123, now=clock)
+    file(db, overdue_avc, "10.mkv", ui_status="ok")
+    file(db, overdue_avc, "12.mkv")
+    _hash_job(db, overdue_avc, "success")
+    clock += timedelta(minutes=1)
+    edit = telegram_outbox.claim_next_outbox(db, bot_key="hevc", now=clock)
+    assert "pending_file_check" not in edit.payload
+    assert edit.payload["edit_pair"]["avc_archive_id"] == overdue_avc.id
+    assert telegram_outbox.finalize_outbox(
+        db, edit.id, edit.token, status="pending", error_kind="temporary",
+        now=clock, next_attempt_at=clock + timedelta(minutes=1),
+    )
+    if change == "avc":
+        overdue_avc.api_present = False
+    elif change == "hevc":
+        archive(db, tid=41276, created=NOW, episodes="1-11", codec="HEVC")
+    elif change == "transient":
+        monkeypatch.setattr(notifications, "query_release_detail", MagicMock(side_effect=RuntimeError("busy")))
+    db.commit()
+    again = telegram_outbox.claim_next_outbox(db, bot_key="hevc", now=clock + timedelta(minutes=2))
+    assert (original.status, original.telegram_message_id) == ("sent", 123)
+    row = db.get(TelegramOutbox, edit.id)
+    if change == "unchanged":
+        assert again.payload == edit.payload and again.payload["edit_message_id"] == 123
+    else:
+        assert again is None and row.attempts == 1
+        assert row.status == ("pending" if change == "transient" else "cancelled")
+
+
+@pytest.mark.parametrize("resolution", ["missing", "paired", "removed", "local_time"])
+def test_baseline_age_cannot_spend_new_missing_notification(db, monkeypatch, resolution):
+    monkeypatch.setattr(notifications, "query_release_detail", hevc_bot.query_release_detail)
+    monkeypatch.setattr(hevc_bot, "utcnow", lambda: NOW + timedelta(hours=24))
+    baseline = archive(db, tid=10, episodes="1-2", created=NOW - timedelta(days=20),
+                       notification_baseline=True)
+    assert notifications.sync_overdue_notifications(db, now=NOW) == 0
+    fresh = archive(db, tid=20, episodes="3-4", created=NOW)
+    if resolution == "local_time":
+        fresh.api_created_at = None
+    else:
+        fresh.created_at = NOW - timedelta(days=2)
+    db.commit()
+    assert notifications.sync_overdue_notifications(db, now=NOW + timedelta(hours=23, minutes=59)) == 0
+    if resolution == "paired":
+        archive(db, tid=21, episodes="3-4", created=NOW + timedelta(hours=23), codec="HEVC")
+    elif resolution == "removed":
+        fresh.api_present = False
+        db.commit()
+    expected = int(resolution in {"missing", "local_time"})
+    assert notifications.sync_overdue_notifications(db, now=NOW + timedelta(hours=24)) == expected
+    assert notifications.sync_overdue_notifications(db, now=NOW + timedelta(hours=30)) == 0
+    assert baseline.notification_baseline and baseline.api_present
+    rows = db.scalars(select(TelegramOutbox)).all()
+    assert len(rows) == expected
+    if expected:
+        assert rows[0].payload_json["kind"] == "hevc_missing_sla"

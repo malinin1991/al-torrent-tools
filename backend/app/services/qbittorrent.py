@@ -320,7 +320,7 @@ def qb_add_torrent(
             )
 
     tags_ok = True
-    if clean_tags:
+    if clean_tags or managed_tags:
         tags_ok = _set_torrent_tags_after_add(client, info_hash, clean_tags, managed_tags=managed_tags)
         if not tags_ok:
             logger.warning(
@@ -617,7 +617,7 @@ def _set_torrent_tags_after_add(
 ) -> bool:
     """После add/Conflict ждёт торрент и ставит genre tags."""
     desired = _normalize_tags(tags)
-    if not desired:
+    if not desired and not managed_tags:
         return True
     desired_keys = {t.casefold() for t in desired}
     candidates = _wait_torrent_hash_candidates(client, info_hash)

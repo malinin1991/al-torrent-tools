@@ -31,6 +31,8 @@ from app.jobs.pipeline_resume_cancelled import run_pipeline_resume_cancelled
 from app.jobs.waiting_master_retry import run_waiting_master_retry
 from app.jobs.waiting_slave_retry import run_waiting_slave_retry
 from app.services import encoder_history
+from app.providers.anilibria.sources import SourceCheckDeferred
+from app.services.torrent_policy import MissingPasskey
 from app.services.sync_outcomes import validate_retry_request
 from app.services.anilibria_auth import login_and_store_token
 from app.services.db_maintenance import purge_false_orphan_events, reset_full, reset_operational_state
@@ -1083,7 +1085,10 @@ async def _qb_complete_master_role(
         }
 
     # Не досылать на slave, пока торрент на master ещё качается (ложный/ранний webhook).
-    if pipeline.status == TorrentPipelineService.STATUS_MASTER_ADDED:
+    if pipeline.status in {
+        TorrentPipelineService.STATUS_MASTER_ADDED, TorrentPipelineService.STATUS_MASTER_COMPLETE,
+        TorrentPipelineService.STATUS_WAITING_SLAVE,
+    }:
         try:
             master_state = pipeline_service.classify_master_torrent(pipeline)
         except Exception as exc:
@@ -1125,6 +1130,8 @@ async def _qb_complete_master_role(
                 "message": updated.error or "Slave недоступен — pipeline в waiting_slave",
             }
         return {"ok": True, "status": updated.status, "pipeline_id": updated.id}
+    except (SourceCheckDeferred, MissingPasskey) as exc:
+        return {"ok": False, "status": pipeline.status, "pipeline_id": pipeline.id, "message": str(exc)}
     except HTTPException:
         raise
     except Exception as exc:

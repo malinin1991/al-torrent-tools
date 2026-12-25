@@ -6,7 +6,7 @@ same lock after the processor's release lock, so activation has one boundary.
 """
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 from functools import lru_cache
@@ -20,20 +20,25 @@ from app.db.models import (
     ReleaseEncoderPolicy, Setting, TorrentArchive, TorrentFile, TrackedRelease,
 )
 from app.services.runtime_settings import get_setting_value, upsert_setting
-from app.services.video_kensetsu import is_video_kensetsu_enabled, resolve_video_kensetsu_base_url
+from app.services.video_kensetsu import InvalidDefaults, is_video_kensetsu_enabled, resolve_video_kensetsu_base_url
 from app.utils.datetime_fmt import as_utc_iso, utcnow
 
 AUTO_KEY = "video_kensetsu_auto_enabled"
 ACTIVE = ("waiting", "ready", "claimed")
+DEFAULTS_RETRY = "encoder_auto_defaults_retry_at"
+DEFAULTS_FAILURES = "encoder_auto_defaults_failures"
+SERVER_RETRY = "encoder_auto_server_retry_at"
 REASONS = {
     "preset": "Требуется пресет", "preset_changed": "Пресет изменился — сохраните назначение заново",
     "settings": "Параметры обновлены — ожидает проверки",
     "metadata": "Ожидает метаданных AVC", "hash": "Ожидает проверки хеша",
     "download": "Ожидает полного исходника", "selection": "Файл не выбран на master",
+    "defaults": "Ожидает исправления общих пресетов Kensetsu",
     "server": "Ожидает подключения Kensetsu", "paused": "Автокодирование на паузе",
     "ready": "Готов к отправке", "sending": "Отправляется",
     "accepted": "Принят Kensetsu", "receipt_pending": "Проверяется приём Kensetsu",
     "unknown": "Приём требует проверки", "already_submitted": "Уже отправлен",
+    "api_absent": "Версия снята с публикации",
     "superseded": "Версия больше не актуальна", "untracked": "Отслеживание выключено",
     "removed": "Исключён из состава", "not_changed": "Содержимое не изменилось",
     "not_avc": "Исходник не AVC", "not_video": "Служебный файл",
@@ -243,9 +248,12 @@ def assess(db, item):
         return "cancelled", "untracked"
     archive = db.scalar(select(TorrentArchive).where(
         TorrentArchive.release_id == item.release_id, TorrentArchive.info_hash == item.info_hash,
-        TorrentArchive.api_present.is_(True), TorrentArchive.superseded.is_(False)).execution_options(populate_existing=True))
-    if not archive:
+        TorrentArchive.superseded.is_(False)).execution_options(populate_existing=True))
+    if not archive or (item.absent_torrent_id is not None and archive.torrent_id != item.absent_torrent_id):
         return "cancelled", "superseded"
+    if not archive.api_present:
+        item.absent_torrent_id = archive.torrent_id
+        return "cancelled", "api_absent"
     codec = classify_archive_codec(quality_json=archive.quality_json, torrent_type=archive.torrent_type)
     if codec is None:
         return "waiting", "metadata"
@@ -314,8 +322,25 @@ def reconcile(db, *, limit=100):
     for file in files:
         register_file(db, file)
     now = utcnow()
+    returned = and_(
+        EncoderAutoItem.state == "cancelled", EncoderAutoItem.block_reason == "api_absent",
+        EncoderAutoItem.claim_token.is_(None), EncoderAutoItem.submission_id.is_(None),
+        EncoderAutoItem.receipt_item_id.is_(None),
+        ~select(EncoderSubmission.id).where(EncoderSubmission.auto_item_id == EncoderAutoItem.id).exists(),
+        select(TorrentArchive.id).where(
+            TorrentArchive.release_id == EncoderAutoItem.release_id,
+            TorrentArchive.info_hash == EncoderAutoItem.info_hash,
+            TorrentArchive.torrent_id == EncoderAutoItem.absent_torrent_id,
+            TorrentArchive.api_present.is_(True), TorrentArchive.superseded.is_(False),
+        ).exists(),
+        select(ReleaseEncoderPolicy.release_id).where(
+            ReleaseEncoderPolicy.release_id == EncoderAutoItem.release_id,
+            ReleaseEncoderPolicy.generation == EncoderAutoItem.generation,
+            ReleaseEncoderPolicy.participating.is_(True),
+        ).exists(),
+    )
     rows = db.scalars(select(EncoderAutoItem).where(
-        or_(EncoderAutoItem.state.in_((*ACTIVE, "receipt_pending")),
+        or_(returned, EncoderAutoItem.state.in_((*ACTIVE, "receipt_pending")),
             and_(EncoderAutoItem.state == "needs_attention", EncoderAutoItem.block_reason == "unknown")),
         EncoderAutoItem.next_attempt_at <= now,
         or_(EncoderAutoItem.claim_token.is_(None), EncoderAutoItem.lease_until <= now)
@@ -328,6 +353,12 @@ def reconcile(db, *, limit=100):
                 continue
         item.claim_token, item.lease_until = None, None
         state, reason = assess(db, item)
+        if item.retry_after:
+            policy = db.get(ReleaseEncoderPolicy, item.release_id)
+            if policy is not None and policy.revision != item.policy_revision:
+                item.retry_after = None
+            elif state == "ready" and item.retry_after > now:
+                state, reason = "waiting", item.block_reason
         transition(db, item, state, reason)
         item.next_attempt_at = now + timedelta(seconds=30)
     db.commit()
@@ -352,7 +383,7 @@ def settle_item(db, item, group):
         return
     if any(i.status == "accepted" for i in receipts):
         transition(db, item, "accepted", "accepted")
-        upsert_setting(db, "encoder_auto_server_retry_at", "")
+        upsert_setting(db, SERVER_RETRY, "")
     elif any(i.status == "sending" for i in receipts):
         transition(db, item, "receipt_pending", "receipt_pending")
     elif any(i.status == "unknown" for i in receipts):
@@ -361,31 +392,48 @@ def settle_item(db, item, group):
         transition(db, item, "needs_attention", "rejected", group.error)
     else:
         transition(db, item, "waiting", "server", group.error)
-        item.next_attempt_at = utcnow() + timedelta(seconds=min(900, 30 * 2 ** min(item.attempts, 5)))
-        upsert_setting(db, "encoder_auto_server_retry_at", item.next_attempt_at.isoformat())
+        item.retry_after = utcnow() + _retry_delay(item.attempts)
+        item.next_attempt_at = utcnow() + timedelta(seconds=30)
+        upsert_setting(db, SERVER_RETRY, item.retry_after.isoformat())
     if any(i.source_json.get("source_conflict") for i in receipts):
         transition(db, item, "needs_attention", "source_conflict")
     item.claim_token, item.lease_until = None, None
 
 
+def _retry_delay(attempts):
+    return timedelta(seconds=min(900, 30 * 2 ** min(max(attempts - 1, 0), 5)))
+
+
+def _cooldown(db, key, now):
+    try:
+        return datetime.fromisoformat(get_setting_value(db, key, "")) > now
+    except (ValueError, TypeError):
+        return False
+
+
 def claim_next(db):
     lock(db)
     now = utcnow()
-    from datetime import datetime
-    try:
-        retry_at = datetime.fromisoformat(get_setting_value(db, "encoder_auto_server_retry_at", ""))
-        if retry_at > now:
-            db.commit()
-            return None
-    except ValueError:
-        pass
+    if _cooldown(db, SERVER_RETRY, now):
+        db.commit()
+        return None
     # One POST/receipt preparation per server, including a crashed sender lease.
     if db.scalar(select(EncoderAutoItem.id).where(
         EncoderAutoItem.state == "claimed", EncoderAutoItem.lease_until > now).limit(1)):
         db.commit()
         return None
-    item = db.scalar(select(EncoderAutoItem).where(
-        EncoderAutoItem.state == "ready").order_by(EncoderAutoItem.id).limit(1))
+    candidates = select(EncoderAutoItem).where(
+        EncoderAutoItem.state == "ready",
+        or_(EncoderAutoItem.retry_after.is_(None), EncoderAutoItem.retry_after <= now),
+    )
+    if _cooldown(db, DEFAULTS_RETRY, now):
+        candidates = candidates.join(
+            ReleaseEncoderPolicy, ReleaseEncoderPolicy.release_id == EncoderAutoItem.release_id,
+        ).where(ReleaseEncoderPolicy.video_id.is_not(None), ReleaseEncoderPolicy.audio_id.is_not(None))
+    item = db.scalar(candidates.order_by(
+        func.coalesce(EncoderAutoItem.last_attempt_at, EncoderAutoItem.created_at),
+        EncoderAutoItem.id,
+    ).limit(1))
     if item is None:
         db.commit()
         return None
@@ -396,6 +444,7 @@ def claim_next(db):
         return None
     item.claim_token, item.lease_until = uuid4().hex, now + timedelta(seconds=660)
     item.attempts += 1
+    item.last_attempt_at, item.retry_after = now, None
     item.policy_revision = db.get(ReleaseEncoderPolicy, item.release_id).revision
     transition(db, item, "claimed", "sending")
     result = item.id, item.claim_token
@@ -414,7 +463,6 @@ def hash_runner():
 
 def plan_hash_checks(db, runner):
     """Repair missing proof using the normal hash job, with a persistent cooldown."""
-    from datetime import datetime
     from app.services.job_runner import JobAlreadyRunningError
     from app.services.releases_view import _info_hashes_with_active_hash_job, resolve_media_file_for_download
     rows = db.scalars(select(EncoderAutoItem).where(
@@ -495,6 +543,7 @@ async def tick(session_factory=None):
                     request_id=uuid4().hex, retry_of=item.submission_id, allow_repeat=False,
                     acknowledge_unknown=False)
         file_id, body = await asyncio.to_thread(options)
+        preflight = None
         with factory() as db:
             try:
                 await submit_files([file_id], body, db, auto_item_id=item_id, claim_token=token)
@@ -502,6 +551,10 @@ async def tick(session_factory=None):
                 # The durable receipt decides retryability, never the scheduler.
                 db.rollback()
                 from fastapi import HTTPException
+                if isinstance(exc, InvalidDefaults):
+                    preflight = "defaults"
+                elif isinstance(exc, HTTPException) and exc.status_code >= 500:
+                    preflight = "server"
                 if isinstance(exc, HTTPException) and isinstance(exc.detail, dict) and exc.detail.get("previous"):
                     lock(db)
                     row = db.get(EncoderAutoItem, item_id)
@@ -518,13 +571,27 @@ async def tick(session_factory=None):
             item = db.get(EncoderAutoItem, item_id)
             if item and item.claim_token == token:
                 group = db.get(EncoderSubmission, item.submission_id) if item.submission_id else None
-                if group:
+                if group and not body.video_id and not body.audio_id and preflight is None:
+                    upsert_setting(db, DEFAULTS_FAILURES, "0")
+                    upsert_setting(db, DEFAULTS_RETRY, "")
+                if group and (group.request_started_at is not None or preflight != "defaults"):
                     settle_item(db, item, group)
                 else:
-                    # Defaults are fetched before receipt creation. Tracking
-                    # may be removed during that await, cancelling this claim.
+                    # A failed defaults GET has no send intent. Never override
+                    # cancellation or an existing POST/receipt.
                     if item.state != "cancelled":
-                        transition(db, item, "waiting", "server")
+                        transition(db, item, "waiting", preflight or "settings")
+                        attempts = item.attempts
+                        if preflight == "defaults":
+                            # Backoff belongs to the shared selection mode, even
+                            # when a different file heads each retry.
+                            failures = get_setting_value(db, DEFAULTS_FAILURES, "0")
+                            attempts = min(6, int(failures) + 1) if failures.isdecimal() else 1
+                            upsert_setting(db, DEFAULTS_FAILURES, str(attempts))
+                        item.retry_after = utcnow() + _retry_delay(attempts)
+                        if preflight:
+                            key = DEFAULTS_RETRY if preflight == "defaults" else SERVER_RETRY
+                            upsert_setting(db, key, item.retry_after.isoformat())
                     item.claim_token, item.lease_until = None, None
                     item.next_attempt_at = utcnow() + timedelta(seconds=30)
             db.commit()

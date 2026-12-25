@@ -5,7 +5,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.db.models import ExtraUrl, JobLog, Setting
+from app.db.models import ExtraUrl, JobLog, Release, Setting
 from app.providers.anilibria.client import AniLibriaNotFoundError
 from app.providers.anilibria.sources import complete_torrent_list
 from app.services.ongoing_watch import (
@@ -215,14 +215,11 @@ async def run_ongoing(db: Session, job_id: int, params: dict[str, Any]) -> None:
             _add_log(db, job_id, "Ongoing: остановка по запросу", "warning")
             raise JobStopRequested()
         try:
-            from app.providers.anilibria.sources import ReleaseSourceClient
-            if isinstance(al_client, ReleaseSourceClient):
-                from app.db.models import Release
-                state = db.get(Release, ref.release_id)
-                if state is not None and state.source == "backoffice":
-                    # Админка проверяет эти релизы своим отдельным, более редким интервалом.
-                    outcome.release(ref.release_id, status="skipped")
-                    continue
+            state = db.get(Release, ref.release_id)
+            if state is not None and state.source == "backoffice":
+                # Даже при выключенной Nova public 404 не снимает наблюдение.
+                outcome.release(ref.release_id, status="skipped")
+                continue
             _add_log(
                 db,
                 job_id,
