@@ -15,6 +15,7 @@ from starlette.requests import Request
 
 from app.api.rest import job_runner, router as api_router
 from app.api.operations_ui import create_operations_router
+from app.api.recovery_ui import create_recovery_router
 from app.api.hevc_workbench import create_hevc_workbench_router
 from app.core.config import settings
 from app.db.models import (
@@ -30,7 +31,7 @@ from app.db.models import (
 )
 from app.db.session import SessionLocal, get_db
 from app.services.job_catalog import load_job_catalog
-from app.services.sync_outcomes import get_failure_page
+from app.services.sync_outcomes import SYNC_JOB_TYPES, get_failure_page
 from app.services.encoder_history import history_page as encoder_history_page_context
 from app.services.job_runner import (
     JobAlreadyRunningError,
@@ -161,6 +162,7 @@ templates.env.globals["static_asset_url"] = static_asset_url
 templates.env.globals["pipeline_ci_stages"] = pipeline_ci_stages
 app.mount("/static", StaticFiles(directory=str(base_path / "static")), name="static")
 app.include_router(create_operations_router(templates, job_runner))
+app.include_router(create_recovery_router(templates, job_runner))
 app.include_router(create_hevc_workbench_router(templates))
 from app.api.automatic_encoder import create_router as create_automatic_encoder_router
 app.include_router(create_automatic_encoder_router(templates))
@@ -879,7 +881,8 @@ def _jobs_page_context(
         "status": status or "",
         "job_catalog": load_job_catalog(db),
         "failure_page": get_failure_page(db, selected_job.id, after_id=failure_after_id)
-        if selected_job is not None and getattr(selected_job, "result_json", None) else None,
+        if selected_job is not None and selected_job.type in SYNC_JOB_TYPES
+        and getattr(selected_job, "result_json", None) else None,
         "failure_after_id": failure_after_id,
     }
 

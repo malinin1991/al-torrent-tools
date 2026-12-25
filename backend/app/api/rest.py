@@ -25,6 +25,7 @@ from app.jobs.force_release_sync import run_force_release_sync
 from app.jobs.meta_sync import run_full_meta_sync, run_meta_sync
 from app.jobs.ongoing import run_ongoing
 from app.jobs.retry_sync_failures import run_retry_sync_failures
+from app.jobs import torrent_recovery
 from app.jobs.orphan_cleanup import run_orphan_cleanup
 from app.jobs.pipeline_reconcile import load_torrent_bytes_with_fallback, run_pipeline_reconcile
 from app.jobs.pipeline_resume_cancelled import run_pipeline_resume_cancelled
@@ -70,6 +71,7 @@ router = APIRouter(prefix="/api")
 job_runner = JobRunner()
 job_runner.register("ongoing", run_ongoing)
 job_runner.register("retry_sync_failures", run_retry_sync_failures)
+job_runner.register(torrent_recovery.JOB_TYPE, torrent_recovery.run_torrent_recovery)
 job_runner.register("full_sync", run_full_sync)
 job_runner.register("backoffice_sync", run_backoffice_sync)
 job_runner.register("meta_sync", run_meta_sync)
@@ -164,6 +166,11 @@ async def create_job(payload: JobCreateIn, db: Session = Depends(get_db)) -> dic
             raise HTTPException(status_code=422, detail=f"{job_type}: target_role должен быть {expected_role}")
         # Job type also selects the concurrency lock; it must match the target.
         params["target_role"] = expected_role
+    if job_type == torrent_recovery.JOB_TYPE:
+        try:
+            params = torrent_recovery.validate_params(params)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
     if job_type == "retry_sync_failures":
         try:
             params = validate_retry_request(db, params)

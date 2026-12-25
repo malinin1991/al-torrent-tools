@@ -1,0 +1,41 @@
+{% import 'partials/recovery_widgets.html' as recovery %}
+{% set job = selected_job %}
+{% set params = job.params_json %}
+{% set role = params.target_role %}
+{% set result = job.result_json or {} %}
+<section class="recovery-results">
+  <h3>Проверка восстановления .torrent <span class="badge badge-muted">Dry-run</span></h3>
+  <p>ID архива
+    {% if params.id_range %}{{ params.id_range|join('–') }}{% else %}
+      {{ params.ids[:10]|join(', ') }}{% if params.ids|length > 10 %}… ({{ params.ids|length }} ID){% endif %}
+    {% endif %}
+    · {{ "master и slave" if role == "both" else "только " ~ role }}
+  </p>
+  {{ recovery.progress(job) }}
+  {% if result.total %}
+  <dl class="recovery-counts{% if role != 'both' %} single-client{% endif %}">
+    {% for key in recovery_categories if role == "both" or key in ("existing", role, "unavailable", "error") %}
+      {% set count = result.categories.get(key, 0) %}
+      <div>
+        <dt>{% if count %}<a href="/jobs/{{ job.id }}/recovery?category={{ key }}">{{ recovery.label(key, role) }}</a>{% else %}{{ recovery.label(key, role) }}{% endif %}</dt>
+        <dd{% if count and key == 'error' %} class="job-status-failed"{% elif count and key == 'unavailable' %} class="job-status-partial"{% endif %}>{{ count }}</dd>
+      </div>
+    {% endfor %}
+  </dl>
+  <p class="muted">
+    {% if role == 'both' %}Учитываются только проверенные копии. Каждый ID посчитан один раз.
+    {% else %}Второй клиент не опрашивался.{% endif %}
+    Содержимое существующих файлов не проверялось.
+  </p>
+  {% if result.warnings %}
+  <p class="badge badge-warn">У {{ result.warnings }} записей есть проверенная копия, но на втором клиенте возникла ошибка или нужна ручная сверка.</p>
+  {% endif %}
+  {% endif %}
+  <div class="row">
+    {{ recovery.stop(job) }}
+    {% if result.processed %}
+      <a href="/jobs/{{ job.id }}/recovery">Открыть отчёт</a>
+      {{ recovery.download(job) }}
+    {% endif %}
+  </div>
+</section>

@@ -27,7 +27,9 @@ function harness() {
   const root = {id:"live", getAttribute:key => attrs[key] ?? null,
     contains:el => options.includes(el),
     querySelectorAll(selector) {
-      if (selector === "input[name][form]:not([type=hidden])" || selector.startsWith("input[")) return options;
+      if (selector.startsWith("input[") || selector.startsWith("select[")) {
+        return options.filter(el => selector.includes(el.tagName.toLowerCase()+"["));
+      }
       if (selector === "details[open][data-sse-key]") return expanded ? [details] : [];
       if (selector === ".table-scroll[aria-label]") return [scroller];
       return [];
@@ -146,6 +148,23 @@ function harness() {
   ui.timers.shift().fn(); await flush(); assert.equal(ui.requests.length,5);
   ui.requests[4].reject(new Error("offline")); await flush();
   ui.timers.shift().fn(); await flush(); assert.equal(ui.requests.length,6);
+
+  const recovery = harness();
+  const fields = () => [
+    input("archive_ids","job-run-torrent_recovery","text",""),
+    {...input("target_role","job-run-torrent_recovery","select-one","both"), tagName:"SELECT"},
+  ];
+  const original = fields(), replaced = fields();
+  recovery.setOptions(original);
+  recovery.refresh(); await flush();
+  original[0].value = "214, 285, 296";
+  original[1].value = "slave";
+  recovery.document.activeElement = original[1];
+  recovery.swap(replaced);
+  assert.equal(replaced[0].value,"214, 285, 296");
+  assert.equal(replaced[1].value,"slave");
+  assert.equal(replaced[1].focused.preventScroll,true);
+  recovery.requests[0].resolve(); await flush();
 
   const feedback = harness();
   feedback.context.initUiSse();

@@ -68,6 +68,15 @@ class JobLog(Base):
     job: Mapped["Job"] = relationship(back_populates="logs")
 
 
+class JobRecoveryRow(Base):
+    """Результат проверки на момент запуска. Указанного archive_id может не быть."""
+
+    __tablename__ = "job_recovery_rows"
+    job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), primary_key=True)
+    archive_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    payload: Mapped[dict] = mapped_column(JSONB, nullable=False)
+
+
 class JobSyncFailure(Base):
     """Persisted exact sync failures, independent of current release/archive rows."""
 

@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+{% import "partials/recovery_widgets.html" as recovery %}
+{% block content %}
+{% set job = selected_job %}
+{% set role = job.params_json.target_role %}
+{% set report = job.result_json %}
+{% set path = '/jobs/' ~ job.id ~ '/recovery' %}
+<section class="card recovery-results">
+  <a href="/jobs?job_type=torrent_recovery&amp;job_id={{ job.id }}#job-detail-live">← К проверке #{{ job.id }}</a>
+  <h1>Отчёт dry-run .torrent</h1>
+  <p>Проверено {{ report.processed }} из {{ report.total }} · {{ 'master и slave' if role == 'both' else 'только ' ~ role }}
+    {% if not report.scan_complete %} · частичный отчёт{% endif %}
+  </p>
+  <div class="row">
+    <form method="get" class="row" action="{{ path }}">
+      <select name="category" aria-label="Категория результата" style="width:auto">
+        <option value="">Все записи ({{ report.processed }})</option>
+        {% for key in recovery_categories if role == "both" or key in ("existing", role, "unavailable", "error") %}
+        <option value="{{ key }}" {% if category == key %}selected{% endif %}>{{ recovery.label(key, role) }} ({{ report.categories.get(key, 0) }})</option>
+        {% endfor %}
+      </select>
+      <button class="btn" type="submit">Показать</button>
+    </form>
+    {{ recovery.download(job) }}
+  </div>
+  <p class="muted">В выгрузке собраны все проверенные ID независимо от фильтра. Прочерк означает, что экспорт не запрашивался.</p>
+  <div class="table-scroll" aria-label="Отчёт dry-run">
+    <table>
+      <thead><tr><th>ID архива</th><th>Релиз / торрент</th><th>Результат</th>
+      {% for r in ('master', 'slave') if role in ('both', r) %}<th>{{ r }}</th>{% endfor %}
+      <th>Info hash</th></tr></thead>
+      <tbody>
+      {% for row in rows %}
+        <tr><td>{{ row.archive_id }}</td><td>{{ row.release_id or '—' }} / {{ row.torrent_id or '—' }}</td>
+          <td>{{ recovery.label(row.category, role) }}<br><code>{{ row.status }}</code></td>
+          {% for r in ('master', 'slave') if role in ('both', r) %}
+          <td>{% if row.get(r) %}<code>{{ row[r].status }}</code>
+            {% if row[r].trackers %}<br><span class="muted">{{ row[r].trackers }}</span>{% endif %}
+            {% else %}—{% endif %}</td>
+          {% endfor %}
+          <td><code>{{ row.info_hash or '—' }}</code></td>
+        </tr>
+      {% else %}
+        <tr><td colspan="6">В этой категории нет записей</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p class="row">
+    {% if page > 1 %}<a href="{{ path }}?category={{ category }}&amp;page={{ page - 1 }}">← Назад</a>{% endif %}
+    Страница {{ page }}
+    {% if more %}<a href="{{ path }}?category={{ category }}&amp;page={{ page + 1 }}">Далее →</a>{% endif %}
+  </p>
+</section>
+{% endblock %}

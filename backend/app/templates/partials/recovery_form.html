@@ -1,0 +1,29 @@
+{% import 'partials/recovery_widgets.html' as recovery %}
+{% if entry.is_active %}
+  {{ recovery.progress(job) }}
+  {{ recovery.stop(job) }}
+{% else %}
+  <form id="job-run-torrent_recovery" class="recovery-form" method="post"
+        action="/actions/run/torrent_recovery" hx-post="/actions/run/torrent_recovery"
+        hx-target="#recovery-feedback" hx-disabled-elt="find button"
+        oninput="document.getElementById('recovery-feedback').textContent = ''">
+    <label>ID архива
+      <input class="input" type="text" name="archive_ids" required maxlength="120000"
+             form="job-run-torrent_recovery" placeholder="214–3278 или 214, 285, 296"
+             aria-describedby="recovery-hint" autocomplete="off" />
+    </label>
+    <span id="recovery-hint" class="muted">Диапазон включительно или список до 10&nbsp;000 ID</span>
+    <label>Проверить экспорт из
+      <select name="target_role" form="job-run-torrent_recovery">
+        <option value="both">Обоих клиентов</option>
+        <option value="master">Только master</option>
+        <option value="slave">Только slave</option>
+      </select>
+    </label>
+    <div id="recovery-feedback" hx-preserve="true" role="alert" class="job-status-failed"></div>
+    <div class="row"><button class="btn" type="submit">Запустить dry-run</button></div>
+  </form>
+{% endif %}
+{% if job %}
+  <p style="margin-bottom:0"><a href="/jobs?job_type=torrent_recovery&amp;job_id={{ job.id }}#job-detail-live">Проверка #{{ job.id }} и отчёт</a></p>
+{% endif %}

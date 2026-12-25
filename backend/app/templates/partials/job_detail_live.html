@@ -31,7 +31,11 @@
     | Ошибка: {{ selected_job.error or "-" }}
   </p>
   {% endif %}
-  {% include 'partials/job_outcome.html' %}
+  {% if selected_job and selected_job.type == "torrent_recovery" %}
+    {% include 'partials/recovery_outcome.html' %}
+  {% else %}
+    {% include 'partials/job_outcome.html' %}
+  {% endif %}
   <div class="log-panel" id="job-logs-panel">
     {% for line in logs %}
     <div class="log-line">

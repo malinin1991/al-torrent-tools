@@ -57,7 +57,7 @@ def _storage_status(service, root, row, digest):
     return "existing" if stat.S_ISREG(meta.st_mode) and meta.st_size else "storage_error"
 
 
-def _snapshot(db, args):
+def _snapshot(db, args, check_stop):
     """Снимок без удержания транзакции на время сетевого обхода."""
     db.execute(text(READ_ONLY))
     root = resolve_torrent_storage_root()
@@ -74,7 +74,9 @@ def _snapshot(db, args):
     ).outerjoin(Release, Release.release_id == TorrentArchive.release_id).where(scope)
     rows = {}
     hashes = set()
-    for row in db.execute(query.order_by(TorrentArchive.id)):
+    for index, row in enumerate(db.execute(query.order_by(TorrentArchive.id))):
+        if index % 100 == 0:
+            check_stop()
         digest = row.info_hash.lower()
         status = _storage_status(service, root, row, digest)
         rows[row.id] = dict(
@@ -100,7 +102,7 @@ def _snapshot(db, args):
         ):
             files[digest].append((path, size))
         for client in db.scalars(select(QbClient).where(
-            QbClient.enabled.is_(True), QbClient.role.in_(ROLES)
+            QbClient.enabled.is_(True), QbClient.role.in_(args.roles)
         )):
             configs[client.role].append(dict(
                 host=client.host, port=client.port, username=client.username,
@@ -253,7 +255,11 @@ class Source:
         return _check_export(data, row, history, key)
 
 
-def _connect(configs, hashes, stack):
+def _noop(*args):
+    pass
+
+
+def _connect(configs, hashes, stack, check_stop=_noop):
     if len(configs) != 1:
         return Source(error="ambiguous" if configs else "not_configured")
     source = Source()
@@ -266,7 +272,11 @@ def _connect(configs, hashes, stack):
         client.auth_log_in()
         source.client = client
         stack.callback(source.close)
-        for batch in batched(sorted(hashes), 100):
+    except Exception as exc:
+        return Source(error=_qb_error(exc))
+    for batch in batched(sorted(hashes), 100):
+        check_stop()
+        try:
             torrents = client.torrents_info(torrent_hashes=list(batch))
             if not isinstance(torrents, Sequence) or isinstance(torrents, (str, bytes)):
                 return Source(error="inventory_error")
@@ -276,22 +286,24 @@ def _connect(configs, hashes, stack):
                     return Source(error="inventory_error")
                 if digest in hashes:
                     source.hashes.add(digest)
-    except Exception as exc:
-        source.error = _qb_error(exc)
+        except Exception as exc:
+            return Source(error=_qb_error(exc))
     return source
 
 
-def _probe(row, sources, history, key, args):
+def _probe(row, sources, history, key, args, check_stop):
     row["history_files"] = len(history)
     for role, source in sources.items():
-        skip = role == "slave" and not args.both and row["master"]["status"] == "verified"
+        check_stop()
+        skip = (role == "slave" and not args.both
+                and row.get("master", {}).get("status") == "verified")
         row[role] = source.check(row, history, key, skip=skip, delay=args.delay_ms / 1000)
     for outcome in ("verified", "review"):
-        for role in ROLES:
+        for role in sources:
             if row[role]["status"] == outcome:
                 row.update(status=outcome, source=role)
                 return
-    results = {row[role]["status"] for role in ROLES}
+    results = {row[role]["status"] for role in sources}
     if results == {"absent"}:
         row["status"] = "not_found"
     elif results <= {"absent", "hash_mismatch", "size_mismatch", "files_mismatch",
@@ -319,43 +331,96 @@ def main(argv=None, *, session_factory=SessionLocal):
     if not 0 <= args.delay_ms <= 60000:
         parser.error("Допустимая задержка 0–60000 мс")
 
-    started = as_utc_iso(utcnow())
+    report = AuditReport(ROLES)
+    try:
+        scan(AuditOptions(**vars(args)), report, session_factory=session_factory,
+             on_row=lambda row: _emit("archive", **row))
+    except SnapshotError as exc:
+        _emit("error", status=str(exc))
+        return 2
+    _emit("summary", **report.summary(), finished_at=as_utc_iso(utcnow()), both=args.both)
+    return int(report.has_issues())
+
+
+@dataclass(frozen=True)
+class AuditOptions:
+    ids: list[int] | None = None
+    id_range: list[int] | None = None
+    roles: tuple[str, ...] = ROLES
+    both: bool = True
+    delay_ms: int = 200
+
+
+class SnapshotError(Exception):
+    """Безопасный код для CLI и UI."""
+
+
+class AuditStopped(Exception):
+    """Отмена до следующего запроса. Незаконченная строка в отчёт не попадает."""
+
+
+class AuditReport:
+    def __init__(self, roles):
+        self.started_at = as_utc_iso(utcnow())
+        self.total = 0
+        self.counts = Counter()
+        self.by_role = {role: Counter() for role in roles}
+        self.selected = Counter()
+
+    def record(self, row):
+        for role, counts in self.by_role.items():
+            if role in row:
+                counts[row[role]["status"]] += 1
+        if row["status"] == "verified":
+            self.selected[row["source"]] += 1
+        self.counts[row["status"]] += 1
+
+    def summary(self):
+        return dict(started_at=self.started_at, total=self.total, counts=dict(self.counts),
+                    by_role={r: dict(c) for r, c in self.by_role.items()},
+                    verified_sources=dict(self.selected))
+
+    def has_issues(self):
+        return (any(set(results) - {"absent", "present_unchecked", "verified"}
+                    for results in self.by_role.values())
+                or bool(set(self.counts) - {"verified", "existing"}))
+
+
+def scan(args: AuditOptions, report: AuditReport, *, session_factory, on_row,
+         on_phase=_noop, check_stop=_noop):
+    """Общий обход для CLI и джоба. Скрипт остаётся пригодным для запуска через stdin."""
+    check_stop()
     try:
         with session_factory() as db:
             try:
-                rows, hashes, files, configs, key = _snapshot(db, args)
+                rows, hashes, files, configs, key = _snapshot(db, args, check_stop)
             finally:
                 db.rollback()
+    except AuditStopped:
+        raise
     except OSError:
-        _emit("error", status="storage_unavailable")
-        return 2
+        raise SnapshotError("storage_unavailable") from None
     except Exception:
-        _emit("error", status="snapshot_failed")
-        return 2
+        raise SnapshotError("snapshot_failed") from None
     if not rows:
-        _emit("error", status="empty_selection")
-        return 2
+        raise SnapshotError("empty_selection")
 
-    counts = Counter()
-    by_role = {role: Counter() for role in ROLES}
-    selected = Counter()
+    report.total = len(rows)
     with ExitStack() as stack:
-        sources = {r: _connect(configs[r], hashes, stack) for r in ROLES} if hashes else {}
+        sources = {}
+        if hashes:
+            for role in args.roles:
+                check_stop()
+                on_phase("inventory_" + role)
+                sources[role] = _connect(configs[role], hashes, stack, check_stop)
+        on_phase("checking")
         for archive_id in sorted(rows):
+            check_stop()
             row = rows[archive_id]
             if row["status"] == "missing":
-                _probe(row, sources, files[row["info_hash"]], key, args)
-                for role in ROLES:
-                    by_role[role][row[role]["status"]] += 1
-                if row["status"] == "verified":
-                    selected[row["source"]] += 1
-            counts[row["status"]] += 1
-            _emit("archive", **row)
-    _emit("summary", started_at=started, finished_at=as_utc_iso(utcnow()), total=len(rows),
-          both=args.both, counts=counts, by_role=by_role, verified_sources=selected)
-    role_errors = any(set(results) - {"absent", "present_unchecked", "verified"}
-                      for results in by_role.values())
-    return int(role_errors or bool(set(counts) - {"verified", "existing"}))
+                _probe(row, sources, files[row["info_hash"]], key, args, check_stop)
+            report.record(row)
+            on_row(row)
 
 
 if __name__ == "__main__":

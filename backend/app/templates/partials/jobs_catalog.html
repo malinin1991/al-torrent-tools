@@ -69,6 +69,9 @@
         {% endif %}
       </div>
 
+      {% if d.type == "torrent_recovery" %}
+      {% include "partials/recovery_form.html" %}
+      {% else %}
       {% if d.type == "full_sync" and d.manual_run %}
       <label class="row job-card-option" style="align-items:center;gap:8px;margin:0 0 4px;font-size:0.85rem;">
         <input type="checkbox" name="force_qb_load" value="true" form="job-run-full_sync" {% if entry.is_active %}disabled{% endif %} />
@@ -211,6 +214,7 @@
         <span class="muted" style="font-size:0.85rem;">{{ d.manual_hint }}</span>
         {% endif %}
       </div>
+      {% endif %}
     </article>
     {% endfor %}
   </div>

@@ -85,6 +85,12 @@ JOB_TYPE_DEFS: tuple[JobTypeDef, ...] = (
         manual_hint="Выберите ошибки в результате исходной синхронизации.",
     ),
     JobTypeDef(
+        type="torrent_recovery",
+        title="Проверка восстановления .torrent",
+        description="Проверяет экспорт отсутствующих .torrent из qBittorrent. Файлы и раздачи останутся без изменений.",
+        run_modes=("dry_run",),
+    ),
+    JobTypeDef(
         type="cleanup_master",
         title="Cleanup Master",
         description="Очистка раздач в master qB по правилам (незарегистрированные и т.п.). По умолчанию dry-run.",

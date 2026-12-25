@@ -47,6 +47,16 @@
       gap: 12px;
     }
     .job-catalog-card h3 { color: #9ad1ff; font-size: 1.05rem; }
+    .recovery-form, .recovery-form label { display: grid; gap: 6px; font-size: .9rem; }
+    .recovery-form .row, .recovery-results .row { flex-wrap: wrap; }
+    .recovery-progress { width: 100%; accent-color: #8dffb0; }
+    .recovery-counts { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 8px; }
+    .recovery-counts.single-client { grid-template-columns: repeat(2,minmax(0,1fr)); }
+    @media (max-width: 720px) { .recovery-counts { grid-template-columns: repeat(2,minmax(0,1fr)); } }
+    .recovery-counts div { background: #232323; padding: 10px; border-radius: 6px; }
+    .recovery-counts dd { margin: 4px 0 0; font-size: 1.2rem; font-variant-numeric: tabular-nums; }
+    .recovery-results { margin-bottom: 16px; overflow-wrap: anywhere; }
+    #job-detail-live { min-width: 0; scroll-margin-top: 12px; }
     .job-card-meta { margin: 0 0 8px; font-size: 0.9rem; }
     .job-meta-line {
       display: flex;
@@ -2048,9 +2058,9 @@
       lazyBodies,
       encodeChecked,
       focus: captureUiFocus(scope),
-      jobOptions: [...scope.querySelectorAll("input[name][form]:not([type=hidden])")]
+      jobOptions: [...scope.querySelectorAll("input[name][form]:not([type=hidden]), select[name][form]")]
         .filter((el) => !el.disabled)
-        .map((el) => ({name: el.name, form: el.getAttribute("form"), value: el.value, checked: el.checked})),
+        .map((el) => ({tag: el.tagName.toLowerCase(), name: el.name, form: el.getAttribute("form"), value: el.value, checked: el.checked})),
       tableScrolls: [...scope.querySelectorAll(".table-scroll[aria-label]")]
         .map((el) => ({label: el.getAttribute("aria-label"), left: el.scrollLeft})),
     };
@@ -2115,11 +2125,11 @@
       }
     });
     (state.jobOptions || []).forEach((saved) => {
-      const input = scope.querySelector(`input[name="${cssAttrQuote(saved.name)}"][form="${cssAttrQuote(saved.form)}"]`);
+      const input = scope.querySelector(`${saved.tag}[name="${cssAttrQuote(saved.name)}"][form="${cssAttrQuote(saved.form)}"]`);
       // An active job disables its options on the server; that state wins.
       if (!input || input.disabled) return;
       input.value = saved.value;
-      input.checked = saved.checked;
+      if (saved.tag === "input") input.checked = saved.checked;
     });
     (state.tableScrolls || []).forEach((saved) => {
       const table = scope.querySelector(`.table-scroll[aria-label="${cssAttrQuote(saved.label)}"]`);
@@ -2200,6 +2210,10 @@
       setUiLiveStatus("Автообновление подключено");
       // Reconnect also refreshes data whose earlier partial request failed.
       if (opened) channels.forEach((ch) => refreshUiSseTargets(ch));
+      // Короткая проверка могла завершиться до первого снимка SSE.
+      else if (document.querySelector("[data-recovery-active]")) {
+        setTimeout(() => refreshUiSseTargets("jobs"), 3000);
+      }
       opened = true;
     };
     channels.forEach((ch) => {

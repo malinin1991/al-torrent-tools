@@ -1,0 +1,39 @@
+{% macro stop(job) %}
+  {% if job.status in ('running', 'pending') %}
+  <form method="post" action="/jobs/{{ job.id }}/recovery/stop">
+    <button class="btn btn-secondary" type="submit">Остановить проверку</button>
+  </form>
+  {% elif job.status == 'stopping' %}
+  <span class="badge badge-warn">Остановка после текущего запроса…</span>
+  {% endif %}
+{% endmacro %}
+
+{% macro progress(job) %}
+  {% set result = job.result_json or {} %}
+  {% set active = job.status in ('pending', 'running', 'stopping') %}
+  <div role="status" {% if active %}data-recovery-active{% endif %}>
+    {% if active %}
+      {{ {'snapshot':'Чтение архива', 'inventory_master':'Запрос списка master',
+          'inventory_slave':'Запрос списка slave', 'checking':'Проверка файлов и экспорта',
+          'complete':'Завершение проверки', 'stopped':'Остановка'}.get(result.phase, 'Ожидание запуска') }}
+    {% elif not result.scan_complete %}
+      Проверка не завершена
+    {% endif %}
+    {% if result.total %}
+      <div>Проверено {{ result.processed }} из {{ result.total }} · {{ (100 * result.processed / result.total)|int }}%</div>
+      <progress class="recovery-progress" aria-label="Проверено записей" value="{{ result.processed }}" max="{{ result.total }}"></progress>
+    {% elif active %}
+      <progress class="recovery-progress" aria-label="Подготовка проверки"></progress>
+    {% endif %}
+  </div>
+{% endmacro %}
+
+{% macro label(key, role) -%}
+  {%- if role != 'both' and key == role -%}Доступен на {{ role }}
+  {%- elif role != 'both' and key == 'unavailable' -%}Недоступен на {{ role }}
+  {%- else -%}{{ recovery_categories[key] }}{%- endif -%}
+{%- endmacro %}
+
+{% macro download(job) %}
+  <a href="/jobs/{{ job.id }}/recovery.jsonl" download>Скачать {{ 'полный' if job.result_json.scan_complete else 'частичный' }} отчёт JSONL</a>
+{% endmacro %}
